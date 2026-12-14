@@ -35,7 +35,10 @@ fn five_unbroken_causeways_earn_the_grand_causeway() {
         .build();
     let edges = geo.path_edges(&path);
     let events = ok(&mut game, P0, &Action::BuildCauseway(edges[3]));
-    assert!(award_events(&events).is_empty());
+    assert_eq!(
+        award_events(&events),
+        [] as [(isles::Award, std::option::Option<isles::PlayerId>); 0]
+    );
     assert_eq!(game.longest_causeways().unwrap()[&P0], 4);
     assert!(game.awards().unwrap().is_empty());
     let events = ok(&mut game, P0, &Action::BuildCauseway(edges[4]));
@@ -48,7 +51,10 @@ fn five_unbroken_causeways_earn_the_grand_causeway() {
     assert_eq!((s.awards, s.longest_causeway, s.total_points()), (1, 5, 3));
     // A sixth keeps it without another event.
     let events = ok(&mut game, P0, &Action::BuildCauseway(edges[5]));
-    assert!(award_events(&events).is_empty());
+    assert_eq!(
+        award_events(&events),
+        [] as [(isles::Award, std::option::Option<isles::PlayerId>); 0]
+    );
 }
 
 #[test]
@@ -277,7 +283,10 @@ fn the_third_warden_earns_the_banner() {
 fn two_wardens_are_not_enough() {
     let mut game = wardens(&[(P0, 1)], None).build();
     let events = ok(&mut game, P0, &Action::PlayWarden);
-    assert!(award_events(&events).is_empty());
+    assert_eq!(
+        award_events(&events),
+        [] as [(isles::Award, std::option::Option<isles::PlayerId>); 0]
+    );
     assert!(game.awards().unwrap().is_empty());
 }
 
@@ -285,7 +294,10 @@ fn two_wardens_are_not_enough() {
 fn equalling_the_banner_holder_is_not_enough() {
     let mut game = wardens(&[(P0, 2), (P1, 3)], Some(P1)).build();
     let events = ok(&mut game, P0, &Action::PlayWarden);
-    assert!(award_events(&events).is_empty());
+    assert_eq!(
+        award_events(&events),
+        [] as [(isles::Award, std::option::Option<isles::PlayerId>); 0]
+    );
     assert_eq!(game.awards().unwrap()[&Award::WardensBanner], P1);
 }
 

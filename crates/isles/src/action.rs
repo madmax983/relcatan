@@ -350,7 +350,7 @@ mod tests {
             Action::EndTurn,
         ];
         for a in actions {
-            assert!(!a.to_string().is_empty());
+            assert_ne!(a.to_string(), "");
         }
         let p = PlayerId(0);
         let events = [
@@ -425,7 +425,7 @@ mod tests {
             "player 0 built a citadel at corner 1"
         );
         for e in events {
-            assert!(!e.to_string().is_empty());
+            assert_ne!(e.to_string(), "");
         }
     }
 }

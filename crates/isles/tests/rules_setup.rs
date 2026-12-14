@@ -208,7 +208,7 @@ fn setup_refuses_other_moves_and_other_seats() {
     }
     let err = refused(&mut game, P1, &Action::BuildOutpost(VertexId(0)));
     assert!(matches!(err, GameError::NotYourMove(PlayerId(1))));
-    assert!(game.legal_actions(P1).unwrap().is_empty());
+    assert_eq!(game.legal_actions(P1).unwrap(), [] as [isles::Action; 0]);
     ok(&mut game, P0, &Action::BuildOutpost(VertexId(0)));
     for a in [Action::BuildOutpost(VertexId(20)), Action::Roll] {
         let err = refused(&mut game, P0, &a);

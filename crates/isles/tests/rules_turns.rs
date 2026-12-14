@@ -156,7 +156,7 @@ fn other_players_may_not_move() {
     ] {
         let mut game = in_phase(phase);
         for p in [P1, P2, PlayerId(9)] {
-            assert!(game.legal_actions(p).unwrap().is_empty());
+            assert_eq!(game.legal_actions(p).unwrap(), [] as [isles::Action; 0]);
             for a in every_kind() {
                 let err = refused(&mut game, p, &a);
                 assert!(

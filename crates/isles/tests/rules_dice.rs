@@ -284,7 +284,7 @@ fn discards_are_exact_and_from_the_hand() {
         &Action::Discard(Bundle::of(Resource::Timber, 1)),
     );
     assert!(matches!(err, GameError::NotYourMove(PlayerId(2))), "{err}");
-    assert!(game.legal_actions(P2).unwrap().is_empty());
+    assert_eq!(game.legal_actions(P2).unwrap(), [] as [isles::Action; 0]);
     // Nor may anyone do anything else meanwhile.
     for a in [Action::EndTurn, Action::Roll, Action::BuyCharter] {
         let err = refused(&mut game, P0, &a);
@@ -308,7 +308,7 @@ fn every_listed_discard_is_exact() {
     for p in [P0, P1] {
         let hand = game.hand(p).unwrap();
         let actions = game.legal_actions(p).unwrap();
-        assert!(!actions.is_empty());
+        assert_ne!(actions, [] as [isles::Action; 0]);
         let distinct: BTreeSet<_> = actions.iter().map(|a| format!("{a:?}")).collect();
         assert_eq!(distinct.len(), actions.len());
         for a in actions {

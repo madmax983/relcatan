@@ -42,7 +42,7 @@ fn reaching_ten_points_wins() {
     assert_eq!(won(&events), Some(P0));
     assert_eq!(game.winner().unwrap(), Some(P0));
     assert_eq!(game.turn_state().unwrap().phase, Phase::Over);
-    assert!(game.awaiting().unwrap().is_empty());
+    assert_eq!(game.awaiting().unwrap(), [] as [isles::PlayerId; 0]);
     assert!(game.log(1).unwrap()[0].contains("wins"));
 }
 
@@ -62,7 +62,7 @@ fn a_finished_game_refuses_every_move() {
     let mut game = s.hand(P0, plenty(2)).build();
     ok(&mut game, P0, &Action::BuildOutpost(spot));
     for p in [P0, P1] {
-        assert!(game.legal_actions(p).unwrap().is_empty());
+        assert_eq!(game.legal_actions(p).unwrap(), [] as [isles::Action; 0]);
         for a in [
             Action::EndTurn,
             Action::Roll,

@@ -174,7 +174,10 @@ fn a_warden_in_the_main_phase_moves_the_storm_then_returns() {
     }));
     assert_eq!(game.turn_state().unwrap().phase, Phase::MoveStorm);
     assert_eq!(game.wardens_played().unwrap().get(&P0), Some(&1));
-    assert!(game.charters_held(P0).unwrap().is_empty());
+    assert_eq!(
+        game.charters_held(P0).unwrap(),
+        [] as [(isles::CardId, isles::CharterKind, u32); 0]
+    );
     let storm = game.storm().unwrap();
     let to = if storm == TileId(0) {
         TileId(1)
@@ -492,7 +495,10 @@ fn a_decree_collects_one_resource_from_everyone() {
 fn a_decree_nobody_can_answer_still_uses_the_charter() {
     let mut game = base().held(CharterKind::Decree, P0, 1).build();
     ok(&mut game, P0, &Action::PlayDecree(Resource::Copper));
-    assert!(game.charters_held(P0).unwrap().is_empty());
+    assert_eq!(
+        game.charters_held(P0).unwrap(),
+        [] as [(isles::CardId, isles::CharterKind, u32); 0]
+    );
     assert!(game.turn_state().unwrap().charter_played);
     assert!(hands_empty(&game));
 }

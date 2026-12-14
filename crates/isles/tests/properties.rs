@@ -48,7 +48,7 @@ const fn is_build(a: &Action) -> bool {
 fn assert_not_stuck(game: &G) {
     let awaiting = game.awaiting().unwrap();
     if game.winner().unwrap().is_some() {
-        assert!(awaiting.is_empty());
+        assert_eq!(awaiting, [] as [isles::PlayerId; 0]);
         return;
     }
     assert!(!awaiting.is_empty(), "nobody may move");
