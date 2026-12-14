@@ -1,0 +1,586 @@
+//! The database itself refuses forbidden states, even when the engine is
+//! bypassed and the relvars are changed directly: keys, foreign keys, CHECK
+//! constraints and database assertions (the Golden Rule).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod rules_support;
+
+use isles::rel::{int, relation, row, text};
+use isles::schema::{CONNECTIVITY, CONSERVATION, heading, names as n};
+use isles::{BuildingKind, Game, Resource};
+use relvar::constraints::ConstraintManagerError;
+use relvar::{
+    Assignment, Database, DatabaseError, InMemoryEngine, PersistentEngine, Relation, ScalarValue,
+    Tuple,
+};
+use rules_support::{G, Geo, P0, P1, Scenario, first_legal, new_game, play_setup, snapshot};
+
+const SEED: u64 = 47;
+
+type Db = Database<InMemoryEngine>;
+
+/// Applies `change` to the game's database, expects it to be refused, and
+/// checks that nothing changed and the game plays on.
+fn rejects(game: G, change: impl FnOnce(&mut Db) -> Result<(), DatabaseError>) -> DatabaseError {
+    let before = snapshot(&game);
+    let mut db = game.into_database();
+    let err = match change(&mut db) {
+        Ok(()) => panic!("the database accepted a forbidden state"),
+        Err(e) => e,
+    };
+    let mut game = Game::from_database(db).unwrap();
+    assert_eq!(
+        snapshot(&game),
+        before,
+        "a refused change left a trace: {err}"
+    );
+    let (p, a) = first_legal(&game);
+    game.apply(p, &a).unwrap();
+    err
+}
+
+fn assertion(err: &DatabaseError, name: &str) {
+    match err {
+        DatabaseError::AssertionViolation(msg) => {
+            assert!(msg.contains(name), "expected {name}, got {msg}");
+        }
+        other => panic!("expected assertion {name}, got {other:?}"),
+    }
+}
+
+fn one(name: &'static str, t: Tuple) -> Relation {
+    relation(heading(name), [t]).unwrap()
+}
+
+fn insert(db: &mut Db, name: &'static str, t: Tuple) -> Result<(), DatabaseError> {
+    db.multiple_assign([(name, Assignment::Insert(one(name, t)))])
+}
+
+fn building(v: i64, p: i64, kind: BuildingKind) -> Tuple {
+    row(&[
+        int("vertex_id", v),
+        int("player_id", p),
+        text("kind", kind.name()),
+    ])
+    .unwrap()
+}
+
+/// `relvar` with `delta` added to `amount` in the tuples `pick` selects.
+fn shifted(db: &Db, relvar: &'static str, pick: impl Fn(&Tuple) -> bool, delta: i64) -> Relation {
+    let current = db.query(relvar).unwrap();
+    let tuples: Vec<Tuple> = current
+        .tuples()
+        .map(|t| {
+            let mut t = t.clone();
+            if pick(&t) {
+                let n = t.get_typed::<i64>("amount").unwrap();
+                t.set("amount".to_string(), ScalarValue::Int(n + delta))
+                    .unwrap();
+            }
+            t
+        })
+        .collect();
+    relation(heading(relvar), tuples).unwrap()
+}
+
+fn is_resource(r: Resource) -> impl Fn(&Tuple) -> bool {
+    move |t| isles::rel::text_of(t, "resource") == Some(r.name())
+}
+
+fn of_player(p: i64, r: Resource) -> impl Fn(&Tuple) -> bool {
+    move |t| t.get_typed::<i64>("player_id") == Some(p) && is_resource(r)(t)
+}
+
+fn set_up() -> G {
+    let mut game = new_game(SEED, 3);
+    play_setup(&mut game);
+    game
+}
+
+// ---- assertions -----------------------------------------------------------------
+
+#[test]
+fn neighbouring_buildings_break_the_distance_rule() {
+    let geo = Geo::new(SEED);
+    let game = set_up();
+    let v = game
+        .buildings_of(P0, BuildingKind::Outpost)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let w = geo.neighbors(v)[0];
+    let err = rejects(game, |db| {
+        insert(db, n::BUILDING, building(w.0, 1, BuildingKind::Outpost))
+    });
+    assertion(&err, "distance_rule");
+}
+
+#[test]
+fn there_is_exactly_one_storm() {
+    let game = set_up();
+    let storm = game.storm().unwrap();
+    let other = i64::from(storm.0 == 0);
+    let err = rejects(game, |db| {
+        insert(db, n::STORM, row(&[int("tile_id", other)]).unwrap())
+    });
+    assertion(&err, "one_storm");
+    let err = rejects(set_up(), |db| {
+        db.multiple_assign([(
+            n::STORM,
+            Assignment::Replace(relation(heading(n::STORM), []).unwrap()),
+        )])
+    });
+    assertion(&err, "one_storm");
+}
+
+#[test]
+fn a_hand_never_goes_negative() {
+    // Conservation holds (the bank gains the card the hand loses); the
+    // CHECK constraint still refuses.
+    let game = set_up();
+    let err = rejects(game, |db| {
+        let have = isles::rel::get_int(
+            db.query(n::HAND)
+                .unwrap()
+                .tuples()
+                .find(|t| of_player(0, Resource::Timber)(t))
+                .unwrap(),
+            "amount",
+        )
+        .unwrap();
+        let hand = shifted(db, n::HAND, of_player(0, Resource::Timber), -have - 1);
+        let bank = shifted(db, n::BANK, is_resource(Resource::Timber), have + 1);
+        db.multiple_assign([
+            (n::HAND, Assignment::Replace(hand)),
+            (n::BANK, Assignment::Replace(bank)),
+        ])
+    });
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::CheckConstraintViolation(_))
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn cards_are_never_made_or_lost() {
+    let err = rejects(set_up(), |db| {
+        let bank = shifted(db, n::BANK, is_resource(Resource::Clay), 1);
+        db.multiple_assign([(n::BANK, Assignment::Replace(bank))])
+    });
+    assertion(&err, CONSERVATION);
+    let err = rejects(set_up(), |db| {
+        let hand = shifted(db, n::HAND, of_player(1, Resource::Salt), 2);
+        db.multiple_assign([(n::HAND, Assignment::Replace(hand))])
+    });
+    assertion(&err, CONSERVATION);
+}
+
+#[test]
+fn a_card_moved_from_bank_to_hand_is_accepted() {
+    // The positive control: the same kind of change, conserving cards.
+    let game = set_up();
+    let mut db = game.into_database();
+    let hand = shifted(&db, n::HAND, of_player(1, Resource::Salt), 2);
+    let bank = shifted(&db, n::BANK, is_resource(Resource::Salt), -2);
+    db.multiple_assign([
+        (n::HAND, Assignment::Replace(hand)),
+        (n::BANK, Assignment::Replace(bank)),
+    ])
+    .unwrap();
+    let game = Game::from_database(db).unwrap();
+    rules_support::assert_conserved(&game);
+}
+
+#[test]
+fn a_causeway_must_connect_to_its_owner() {
+    let geo = Geo::new(SEED);
+    let game = set_up();
+    let mine: Vec<_> = game
+        .buildings_of(P0, BuildingKind::Outpost)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let near = geo.closed(&mine.iter().copied().collect());
+    let far = geo
+        .island
+        .sides
+        .iter()
+        .find(|s| {
+            !near.contains(&s.a)
+                && !near.contains(&s.b)
+                && !game
+                    .database()
+                    .query(n::CAUSEWAY)
+                    .unwrap()
+                    .tuples()
+                    .any(|t| t.get_typed::<i64>("edge_id") == Some(s.id.0))
+        })
+        .unwrap()
+        .id;
+    let err = rejects(game, |db| {
+        insert(
+            db,
+            n::CAUSEWAY,
+            row(&[int("edge_id", far.0), int("player_id", 0)]).unwrap(),
+        )
+    });
+    assertion(&err, CONNECTIVITY);
+}
+
+#[test]
+fn a_causeway_with_no_building_at_all_is_disconnected() {
+    let geo = Geo::new(SEED);
+    let c = geo.centre().corners;
+    let err = rejects(Scenario::new(SEED, 2).outpost(c[0], P0).build(), |db| {
+        insert(
+            db,
+            n::CAUSEWAY,
+            row(&[int("edge_id", geo.edge(c[0], c[1]).0), int("player_id", 1)]).unwrap(),
+        )
+    });
+    assertion(&err, CONNECTIVITY);
+}
+
+fn deck_card(db: &Db) -> i64 {
+    db.query(n::DECK)
+        .unwrap()
+        .tuples()
+        .next()
+        .unwrap()
+        .get_typed::<i64>("card_id")
+        .unwrap()
+}
+
+#[test]
+fn a_charter_is_never_both_in_the_deck_and_held() {
+    let err = rejects(set_up(), |db| {
+        let card = deck_card(db);
+        insert(
+            db,
+            n::HELD,
+            row(&[
+                int("card_id", card),
+                int("player_id", 0),
+                int("bought_turn", 1),
+            ])
+            .unwrap(),
+        )
+    });
+    assertion(&err, "deck_and_hands_disjoint");
+}
+
+#[test]
+fn a_charter_is_never_both_held_and_played() {
+    let game = Scenario::new(SEED, 2)
+        .held(isles::CharterKind::Warden, P1, 1)
+        .build();
+    let err = rejects(game, |db| {
+        let card = db
+            .query(n::HELD)
+            .unwrap()
+            .tuples()
+            .next()
+            .unwrap()
+            .get_typed::<i64>("card_id")
+            .unwrap();
+        insert(
+            db,
+            n::PLAYED,
+            row(&[
+                int("card_id", card),
+                int("player_id", 1),
+                int("played_turn", 2),
+            ])
+            .unwrap(),
+        )
+    });
+    assertion(&err, "held_and_played_disjoint");
+}
+
+#[test]
+fn a_charter_never_vanishes() {
+    let err = rejects(set_up(), |db| {
+        let card = deck_card(db);
+        db.delete(n::DECK, |t| t.get_typed::<i64>("card_id") == Some(card))
+            .map(|_| ())
+    });
+    assertion(&err, "every_charter_somewhere");
+}
+
+#[test]
+fn six_outposts_are_too_many() {
+    let geo = Geo::new(SEED);
+    let spots = geo.spread(6, &std::collections::BTreeSet::new());
+    let mut s = Scenario::new(SEED, 2);
+    for &v in &spots[..5] {
+        s = s.outpost(v, P0);
+    }
+    let game = s.build();
+    let err = rejects(game, |db| {
+        insert(
+            db,
+            n::BUILDING,
+            building(spots[5].0, 0, BuildingKind::Outpost),
+        )
+    });
+    assertion(&err, "outpost_limit");
+}
+
+#[test]
+fn five_citadels_are_too_many() {
+    let geo = Geo::new(SEED);
+    let spots = geo.spread(5, &std::collections::BTreeSet::new());
+    let mut s = Scenario::new(SEED, 2);
+    for &v in &spots[..4] {
+        s = s.citadel(v, P0);
+    }
+    let err = rejects(s.build(), |db| {
+        insert(
+            db,
+            n::BUILDING,
+            building(spots[4].0, 0, BuildingKind::Citadel),
+        )
+    });
+    assertion(&err, "citadel_limit");
+}
+
+#[test]
+fn sixteen_causeways_are_too_many() {
+    let geo = Geo::new(SEED);
+    let c = geo.centre().corners;
+    let mut reached = vec![c[0]];
+    let mut edges = Vec::new();
+    let mut i = 0;
+    while edges.len() < 16 {
+        let at = reached[i];
+        for w in geo.neighbors(at) {
+            if edges.len() < 16 && !reached.contains(&w) {
+                reached.push(w);
+                edges.push(geo.edge(at, w));
+            }
+        }
+        i += 1;
+    }
+    let mut s = Scenario::new(SEED, 2).outpost(c[0], P0);
+    for &e in &edges[..15] {
+        s = s.causeway(e, P0);
+    }
+    let err = rejects(s.build(), |db| {
+        insert(
+            db,
+            n::CAUSEWAY,
+            row(&[int("edge_id", edges[15].0), int("player_id", 0)]).unwrap(),
+        )
+    });
+    assertion(&err, "causeway_limit");
+}
+
+#[test]
+fn there_is_at_most_one_winner() {
+    let err = rejects(set_up(), |db| {
+        let two = relation(
+            heading(n::WINNER),
+            [
+                row(&[int("player_id", 0)]).unwrap(),
+                row(&[int("player_id", 1)]).unwrap(),
+            ],
+        )
+        .unwrap();
+        db.multiple_assign([(n::WINNER, Assignment::Replace(two))])
+    });
+    assertion(&err, "one_winner");
+}
+
+#[test]
+fn there_is_exactly_one_turn_state() {
+    let game = set_up();
+    let mut second = rules_support::game_row(&game.turn_state().unwrap());
+    second
+        .set("game_id".to_string(), ScalarValue::Int(2))
+        .unwrap();
+    let err = rejects(game, |db| insert(db, n::GAME, second));
+    assertion(&err, "one_game");
+}
+
+#[test]
+fn every_player_has_a_hand_row_for_every_resource() {
+    let err = rejects(set_up(), |db| {
+        // Move player 2's copper row into the bank so cards are conserved.
+        let copper = isles::rel::get_int(
+            db.query(n::HAND)
+                .unwrap()
+                .tuples()
+                .find(|t| of_player(2, Resource::Copper)(t))
+                .unwrap(),
+            "amount",
+        )
+        .unwrap();
+        let hand = db
+            .query(n::HAND)
+            .unwrap()
+            .restrict(|t| !of_player(2, Resource::Copper)(t));
+        let bank = shifted(db, n::BANK, is_resource(Resource::Copper), copper);
+        db.multiple_assign([
+            (n::HAND, Assignment::Replace(hand)),
+            (n::BANK, Assignment::Replace(bank)),
+        ])
+    });
+    assertion(&err, "hands_name_seated_players");
+}
+
+// ---- keys, foreign keys and CHECKs ----------------------------------------------------
+
+#[test]
+fn one_building_per_corner() {
+    let game = set_up();
+    let v = game
+        .buildings_of(P0, BuildingKind::Outpost)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let err = rejects(game, |db| {
+        db.insert(n::BUILDING, building(v.0, 1, BuildingKind::Citadel))
+    });
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::PrimaryKeyViolation)
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn pieces_stand_on_the_board_and_belong_to_players() {
+    let err = rejects(set_up(), |db| {
+        db.insert(n::BUILDING, building(99, 0, BuildingKind::Outpost))
+    });
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::ForeignKeyViolation(_))
+        ),
+        "{err:?}"
+    );
+    let err = rejects(set_up(), |db| {
+        db.insert(
+            n::CAUSEWAY,
+            row(&[int("edge_id", 0), int("player_id", 7)]).unwrap(),
+        )
+    });
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::ForeignKeyViolation(_))
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn unknown_building_kinds_and_bad_dice_are_refused() {
+    let err = rejects(set_up(), |db| {
+        db.insert(
+            n::BUILDING,
+            row(&[
+                int("vertex_id", 0),
+                int("player_id", 0),
+                text("kind", "tower"),
+            ])
+            .unwrap(),
+        )
+    });
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::CheckConstraintViolation(_))
+        ),
+        "{err:?}"
+    );
+    let err = rejects(set_up(), |db| {
+        db.insert(
+            n::DICE,
+            row(&[int("game_id", 1), int("d1", 7), int("d2", 1)]).unwrap(),
+        )
+    });
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::CheckConstraintViolation(_))
+        ),
+        "{err:?}"
+    );
+}
+
+// ---- reopened saves ---------------------------------------------------------------------
+
+#[test]
+fn a_resumed_save_still_enforces_the_closure_assertions() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut game = Game::create(
+            PersistentEngine::open(dir.path()).unwrap(),
+            &rules_support::config(SEED, 2),
+        )
+        .unwrap();
+        let (p, a) = {
+            let p = game.awaiting().unwrap()[0];
+            (p, game.legal_actions(p).unwrap()[0].clone())
+        };
+        game.apply(p, &a).unwrap();
+    }
+    let game = Game::resume(PersistentEngine::open(dir.path()).unwrap()).unwrap();
+    let mut db = game.into_database();
+    let current = db.query(n::BANK).unwrap();
+    let tuples: Vec<Tuple> = current
+        .tuples()
+        .map(|t| {
+            let mut t = t.clone();
+            t.set("amount".to_string(), ScalarValue::Int(20)).unwrap();
+            t
+        })
+        .collect();
+    let bank = relation(heading(n::BANK), tuples).unwrap();
+    let err = db
+        .multiple_assign([(n::BANK, Assignment::Replace(bank))])
+        .unwrap_err();
+    assertion(&err, CONSERVATION);
+}
+
+#[test]
+fn a_save_opened_without_the_engine_refuses_every_change() {
+    // Relvar stores only the closure assertions' names: a database opened
+    // without registering them refuses changes rather than skipping checks.
+    let dir = tempfile::tempdir().unwrap();
+    {
+        Game::create(
+            PersistentEngine::open(dir.path()).unwrap(),
+            &rules_support::config(SEED, 2),
+        )
+        .unwrap();
+    }
+    let mut db = Database::new(PersistentEngine::open(dir.path()).unwrap());
+    let err = db
+        .multiple_assign([(
+            n::STORM,
+            Assignment::Replace(
+                relation(heading(n::STORM), [row(&[int("tile_id", 3)]).unwrap()]).unwrap(),
+            ),
+        )])
+        .unwrap_err();
+    assert!(
+        matches!(err, DatabaseError::UnregisteredAssertion(_)),
+        "{err:?}"
+    );
+    // The game itself registers them and plays on.
+    let mut game = Game::from_database(db).unwrap();
+    let p = game.awaiting().unwrap()[0];
+    let a = game.legal_actions(p).unwrap()[0].clone();
+    game.apply(p, &a).unwrap();
+}
