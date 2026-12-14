@@ -1,0 +1,23 @@
+[package]
+name = "isles-cli"
+description = "Play Tuple Isles in the terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tuple-isles"
+path = "src/main.rs"
+
+[dependencies]
+isles.workspace = true
+relvar.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

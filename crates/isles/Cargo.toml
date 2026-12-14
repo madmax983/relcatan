@@ -1,0 +1,19 @@
+[package]
+name = "isles"
+description = "Tuple Isles: a hex-island trading and building game whose whole state lives in Relvar relvars"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+relvar.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

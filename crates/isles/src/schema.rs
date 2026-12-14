@@ -1,0 +1,846 @@
+//! The database schema: every relvar of a game, its keys and foreign keys,
+//! and the database assertions that make illegal states unrepresentable.
+//!
+//! See `docs/schema.md` for the diagram. Three kinds of rule live here:
+//!
+//! - **keys and foreign keys**: one building per vertex, one causeway per
+//!   edge, every piece owned by a seated player, every card in the deck;
+//! - **CHECK constraints**: counts are never negative, kinds are known names;
+//! - **database assertions** (TTM RM Prescription 23, the Golden Rule),
+//!   checked after every statement: the distance rule between outposts,
+//!   piece limits, exactly one storm, the charter deck partition, resource
+//!   conservation and causeway connectivity.
+//!
+//! The engine checks every rule itself first, to report a helpful error;
+//! the database is the backstop that makes a bug in the engine fail loudly
+//! instead of corrupting a game.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use relvar::algebra::Aggregation;
+use relvar::constraints::{
+    AssertionCondition, CandidateKey, CheckConstraint, CheckConstraints, CmpOp,
+    ConstraintExpression, DatabaseAssertion, DeclarativeAssertion, ForeignKey,
+    ForeignKeyConstraints, KeyConstraints, PrimaryKey, ValueOrRef,
+};
+use relvar::{Database, Query, RelationType, ScalarType, ScalarValue, StorageEngine};
+
+use crate::domain::{BuildingKind, CharterKind, Resource, cost};
+use crate::error::{AlgebraExt, Result};
+use crate::rel::{get_count, get_int, get_text, relation_type};
+
+/// Attribute type shorthand for the schema table.
+#[derive(Debug, Clone, Copy)]
+enum Ty {
+    Int,
+    Text,
+    Bool,
+}
+
+impl Ty {
+    const fn scalar(self) -> ScalarType {
+        match self {
+            Self::Int => ScalarType::Int,
+            Self::Text => ScalarType::String,
+            Self::Bool => ScalarType::Bool,
+        }
+    }
+}
+
+/// A foreign key: `(attributes, referenced relvar, referenced attributes)`.
+type Fk = (
+    &'static [&'static str],
+    &'static str,
+    &'static [&'static str],
+);
+
+/// One relvar's definition.
+struct Def {
+    name: &'static str,
+    attrs: &'static [(&'static str, Ty)],
+    key: &'static [&'static str],
+    alternate_keys: &'static [&'static [&'static str]],
+    foreign_keys: &'static [Fk],
+}
+
+use Ty::{Bool, Int, Text};
+
+/// Relvar names.
+pub mod names {
+    /// The five resources.
+    pub const RESOURCE: &str = "RESOURCE";
+    /// Which resource each producing terrain yields.
+    pub const TERRAIN_YIELD: &str = "TERRAIN_YIELD";
+    /// The hexes.
+    pub const TILE: &str = "TILE";
+    /// Number tokens of the producing hexes.
+    pub const TILE_TOKEN: &str = "TILE_TOKEN";
+    /// Corners.
+    pub const VERTEX: &str = "VERTEX";
+    /// Which corners each hex has.
+    pub const TILE_VERTEX: &str = "TILE_VERTEX";
+    /// Sides.
+    pub const EDGE: &str = "EDGE";
+    /// Each side's two ends.
+    pub const EDGE_END: &str = "EDGE_END";
+    /// Corners one side apart (both directions).
+    pub const NEIGHBOR: &str = "NEIGHBOR";
+    /// Corners with a 3:1 harbor.
+    pub const HARBOR_ANY: &str = "HARBOR_ANY";
+    /// Corners with a 2:1 harbor and its resource.
+    pub const HARBOR_SPECIAL: &str = "HARBOR_SPECIAL";
+    /// The players.
+    pub const PLAYER: &str = "PLAYER";
+    /// Cards in each player's hand, per resource.
+    pub const HAND: &str = "HAND";
+    /// Cards in the bank, per resource.
+    pub const BANK: &str = "BANK";
+    /// Outposts and citadels.
+    pub const BUILDING: &str = "BUILDING";
+    /// Causeways.
+    pub const CAUSEWAY: &str = "CAUSEWAY";
+    /// Where the storm is.
+    pub const STORM: &str = "STORM";
+    /// Every charter card.
+    pub const CHARTER: &str = "CHARTER";
+    /// Undrawn charters, with their place in the pile.
+    pub const DECK: &str = "DECK";
+    /// Charters in players' hands.
+    pub const HELD: &str = "HELD";
+    /// Charters played.
+    pub const PLAYED: &str = "PLAYED";
+    /// Who holds each award.
+    pub const AWARD: &str = "AWARD";
+    /// The turn state (one tuple).
+    pub const GAME: &str = "GAME";
+    /// The last roll (empty until the first roll of a turn).
+    pub const DICE: &str = "DICE";
+    /// Players who still owe a discard after a 7.
+    pub const DISCARD_DUE: &str = "DISCARD_DUE";
+    /// The winner (empty while the game runs).
+    pub const WINNER: &str = "WINNER";
+    /// The game log.
+    pub const LOG: &str = "LOG";
+}
+
+use names as n;
+
+const DEFS: &[Def] = &[
+    Def {
+        name: n::RESOURCE,
+        attrs: &[("resource", Text)],
+        key: &["resource"],
+        alternate_keys: &[],
+        foreign_keys: &[],
+    },
+    Def {
+        name: n::TERRAIN_YIELD,
+        attrs: &[("terrain", Text), ("resource", Text)],
+        key: &["terrain"],
+        alternate_keys: &[&["resource"]],
+        foreign_keys: &[(&["resource"], n::RESOURCE, &["resource"])],
+    },
+    Def {
+        name: n::TILE,
+        attrs: &[("tile_id", Int), ("q", Int), ("r", Int), ("terrain", Text)],
+        key: &["tile_id"],
+        alternate_keys: &[&["q", "r"]],
+        foreign_keys: &[],
+    },
+    Def {
+        name: n::TILE_TOKEN,
+        attrs: &[("tile_id", Int), ("token", Int)],
+        key: &["tile_id"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["tile_id"], n::TILE, &["tile_id"])],
+    },
+    Def {
+        name: n::VERTEX,
+        attrs: &[("vertex_id", Int), ("x", Int), ("y", Int)],
+        key: &["vertex_id"],
+        alternate_keys: &[&["x", "y"]],
+        foreign_keys: &[],
+    },
+    Def {
+        name: n::TILE_VERTEX,
+        attrs: &[("tile_id", Int), ("vertex_id", Int)],
+        key: &["tile_id", "vertex_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["tile_id"], n::TILE, &["tile_id"]),
+            (&["vertex_id"], n::VERTEX, &["vertex_id"]),
+        ],
+    },
+    Def {
+        name: n::EDGE,
+        attrs: &[("edge_id", Int), ("a", Int), ("b", Int)],
+        key: &["edge_id"],
+        alternate_keys: &[&["a", "b"]],
+        foreign_keys: &[
+            (&["a"], n::VERTEX, &["vertex_id"]),
+            (&["b"], n::VERTEX, &["vertex_id"]),
+        ],
+    },
+    Def {
+        name: n::EDGE_END,
+        attrs: &[("edge_id", Int), ("vertex_id", Int)],
+        key: &["edge_id", "vertex_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["edge_id"], n::EDGE, &["edge_id"]),
+            (&["vertex_id"], n::VERTEX, &["vertex_id"]),
+        ],
+    },
+    Def {
+        name: n::NEIGHBOR,
+        attrs: &[("vertex_id", Int), ("neighbor_id", Int)],
+        key: &["vertex_id", "neighbor_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["vertex_id"], n::VERTEX, &["vertex_id"]),
+            (&["neighbor_id"], n::VERTEX, &["vertex_id"]),
+        ],
+    },
+    Def {
+        name: n::HARBOR_ANY,
+        attrs: &[("vertex_id", Int)],
+        key: &["vertex_id"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["vertex_id"], n::VERTEX, &["vertex_id"])],
+    },
+    Def {
+        name: n::HARBOR_SPECIAL,
+        attrs: &[("vertex_id", Int), ("resource", Text)],
+        key: &["vertex_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["vertex_id"], n::VERTEX, &["vertex_id"]),
+            (&["resource"], n::RESOURCE, &["resource"]),
+        ],
+    },
+    Def {
+        name: n::PLAYER,
+        attrs: &[("player_id", Int), ("name", Text), ("kind", Text)],
+        key: &["player_id"],
+        alternate_keys: &[],
+        foreign_keys: &[],
+    },
+    Def {
+        name: n::HAND,
+        attrs: &[("player_id", Int), ("resource", Text), ("amount", Int)],
+        key: &["player_id", "resource"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["player_id"], n::PLAYER, &["player_id"]),
+            (&["resource"], n::RESOURCE, &["resource"]),
+        ],
+    },
+    Def {
+        name: n::BANK,
+        attrs: &[("resource", Text), ("amount", Int)],
+        key: &["resource"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["resource"], n::RESOURCE, &["resource"])],
+    },
+    Def {
+        name: n::BUILDING,
+        attrs: &[("vertex_id", Int), ("player_id", Int), ("kind", Text)],
+        key: &["vertex_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["vertex_id"], n::VERTEX, &["vertex_id"]),
+            (&["player_id"], n::PLAYER, &["player_id"]),
+        ],
+    },
+    Def {
+        name: n::CAUSEWAY,
+        attrs: &[("edge_id", Int), ("player_id", Int)],
+        key: &["edge_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["edge_id"], n::EDGE, &["edge_id"]),
+            (&["player_id"], n::PLAYER, &["player_id"]),
+        ],
+    },
+    Def {
+        name: n::STORM,
+        attrs: &[("tile_id", Int)],
+        key: &["tile_id"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["tile_id"], n::TILE, &["tile_id"])],
+    },
+    Def {
+        name: n::CHARTER,
+        attrs: &[("card_id", Int), ("kind", Text)],
+        key: &["card_id"],
+        alternate_keys: &[],
+        foreign_keys: &[],
+    },
+    Def {
+        name: n::DECK,
+        attrs: &[("card_id", Int), ("position", Int)],
+        key: &["card_id"],
+        alternate_keys: &[&["position"]],
+        foreign_keys: &[(&["card_id"], n::CHARTER, &["card_id"])],
+    },
+    Def {
+        name: n::HELD,
+        attrs: &[("card_id", Int), ("player_id", Int), ("bought_turn", Int)],
+        key: &["card_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["card_id"], n::CHARTER, &["card_id"]),
+            (&["player_id"], n::PLAYER, &["player_id"]),
+        ],
+    },
+    Def {
+        name: n::PLAYED,
+        attrs: &[("card_id", Int), ("player_id", Int), ("played_turn", Int)],
+        key: &["card_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["card_id"], n::CHARTER, &["card_id"]),
+            (&["player_id"], n::PLAYER, &["player_id"]),
+        ],
+    },
+    Def {
+        name: n::AWARD,
+        attrs: &[("award", Text), ("player_id", Int)],
+        key: &["award"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["player_id"], n::PLAYER, &["player_id"])],
+    },
+    Def {
+        name: n::GAME,
+        attrs: &[
+            ("game_id", Int),
+            ("phase", Text),
+            ("turn", Int),
+            ("current", Int),
+            ("setup_step", Int),
+            ("rolled", Bool),
+            ("charter_played", Bool),
+            ("free_causeways", Int),
+            ("rng", Int),
+            ("seed", Int),
+            ("next_log", Int),
+        ],
+        key: &["game_id"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["current"], n::PLAYER, &["player_id"])],
+    },
+    Def {
+        name: n::DICE,
+        attrs: &[("game_id", Int), ("d1", Int), ("d2", Int)],
+        key: &["game_id"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["game_id"], n::GAME, &["game_id"])],
+    },
+    Def {
+        name: n::DISCARD_DUE,
+        attrs: &[("player_id", Int), ("amount", Int)],
+        key: &["player_id"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["player_id"], n::PLAYER, &["player_id"])],
+    },
+    Def {
+        name: n::WINNER,
+        attrs: &[("player_id", Int)],
+        key: &["player_id"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["player_id"], n::PLAYER, &["player_id"])],
+    },
+    Def {
+        name: n::LOG,
+        attrs: &[("seq", Int), ("turn", Int), ("text", Text)],
+        key: &["seq"],
+        alternate_keys: &[],
+        foreign_keys: &[],
+    },
+];
+
+fn def(name: &str) -> Option<&'static Def> {
+    DEFS.iter().find(|d| d.name == name)
+}
+
+/// The heading of relvar `name`.
+///
+/// # Panics
+///
+/// Never for the names in [`names`]; any other name is a programming error
+/// caught by the tests (every name used by the engine is one of them).
+#[must_use]
+pub fn heading(name: &str) -> RelationType {
+    let attrs: Vec<(&str, ScalarType)> = def(name)
+        .map(|d| d.attrs.iter().map(|&(a, t)| (a, t.scalar())).collect())
+        .unwrap_or_default();
+    relation_type(&attrs)
+}
+
+/// Every relvar name, in creation order (referenced before referencing).
+#[must_use]
+pub fn relvar_names() -> Vec<&'static str> {
+    DEFS.iter().map(|d| d.name).collect()
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn ge_zero(name: &str, attr: &str) -> CheckConstraint {
+    CheckConstraint::new(
+        name,
+        format!("{attr} is never negative"),
+        ConstraintExpression::Cmp {
+            left: attr.to_string(),
+            op: CmpOp::Ge,
+            right: ValueOrRef::Value(ScalarValue::Int(0)),
+        },
+    )
+}
+
+fn one_of(name: &str, attr: &str, allowed: &[&str]) -> CheckConstraint {
+    let eq = |v: &str| ConstraintExpression::Cmp {
+        left: attr.to_string(),
+        op: CmpOp::Eq,
+        right: ValueOrRef::Value(ScalarValue::String(v.to_string())),
+    };
+    let expr = allowed.iter().skip(1).fold(eq(allowed[0]), |acc, v| {
+        ConstraintExpression::Or(Box::new(acc), Box::new(eq(v)))
+    });
+    CheckConstraint::new(name, format!("{attr} is one of {allowed:?}"), expr)
+}
+
+fn between(name: &str, attr: &str, lo: i64, hi: i64) -> CheckConstraint {
+    let cmp = |op, v| ConstraintExpression::Cmp {
+        left: attr.to_string(),
+        op,
+        right: ValueOrRef::Value(ScalarValue::Int(v)),
+    };
+    CheckConstraint::new(
+        name,
+        format!("{attr} is between {lo} and {hi}"),
+        ConstraintExpression::And(Box::new(cmp(CmpOp::Ge, lo)), Box::new(cmp(CmpOp::Le, hi))),
+    )
+}
+
+fn checks() -> Vec<(&'static str, CheckConstraints)> {
+    let resources: Vec<&str> = Resource::ALL.iter().map(|r| r.name()).collect();
+    let charters: Vec<&str> = CharterKind::ALL.iter().map(|k| k.name()).collect();
+    vec![
+        (
+            n::RESOURCE,
+            CheckConstraints::new().with_constraint(one_of(
+                "known_resource",
+                "resource",
+                &resources,
+            )),
+        ),
+        (
+            n::HAND,
+            CheckConstraints::new().with_constraint(ge_zero("hand_non_negative", "amount")),
+        ),
+        (
+            n::BANK,
+            CheckConstraints::new().with_constraint(ge_zero("bank_non_negative", "amount")),
+        ),
+        (
+            n::BUILDING,
+            CheckConstraints::new().with_constraint(one_of(
+                "known_building",
+                "kind",
+                &[BuildingKind::Outpost.name(), BuildingKind::Citadel.name()],
+            )),
+        ),
+        (
+            n::PLAYER,
+            CheckConstraints::new().with_constraint(one_of(
+                "known_seat_kind",
+                "kind",
+                &["human", "bot"],
+            )),
+        ),
+        (
+            n::CHARTER,
+            CheckConstraints::new().with_constraint(one_of("known_charter", "kind", &charters)),
+        ),
+        (
+            n::TILE_TOKEN,
+            CheckConstraints::new()
+                .with_constraint(between("token_range", "token", 2, 12))
+                .with_constraint(CheckConstraint::new(
+                    "no_seven_token",
+                    "7 is never a token",
+                    ConstraintExpression::Cmp {
+                        left: "token".to_string(),
+                        op: CmpOp::Ne,
+                        right: ValueOrRef::Value(ScalarValue::Int(7)),
+                    },
+                )),
+        ),
+        (
+            n::DICE,
+            CheckConstraints::new()
+                .with_constraint(between("die_one", "d1", 1, 6))
+                .with_constraint(between("die_two", "d2", 1, 6)),
+        ),
+        (
+            n::DISCARD_DUE,
+            CheckConstraints::new().with_constraint(ge_zero("discard_non_negative", "amount")),
+        ),
+        (
+            n::GAME,
+            CheckConstraints::new()
+                .with_constraint(ge_zero("turn_non_negative", "turn"))
+                .with_constraint(ge_zero("free_causeways_non_negative", "free_causeways")),
+        ),
+    ]
+}
+
+/// Creates every relvar with its keys, foreign keys and CHECK constraints.
+///
+/// # Errors
+///
+/// Any error Relvar reports (for example, a relvar of the same name exists).
+pub fn create<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
+    for d in DEFS {
+        db.create_relvar(d.name, heading(d.name))?;
+        let mut keys =
+            KeyConstraints::new().with_primary_key(PrimaryKey::new(strings(d.key)).alg()?);
+        for alt in d.alternate_keys {
+            keys = keys.with_candidate_key(CandidateKey::new(strings(alt)).alg()?);
+        }
+        db.set_key_constraints(d.name, keys)?;
+    }
+    for d in DEFS.iter().filter(|d| !d.foreign_keys.is_empty()) {
+        let mut fks = ForeignKeyConstraints::new();
+        for (from, target, to) in d.foreign_keys {
+            fks = fks.with_foreign_key(
+                ForeignKey::new(strings(from), (*target).to_string(), strings(to)).alg()?,
+            );
+        }
+        db.set_foreign_key_constraints(d.name, fks)?;
+    }
+    for (relvar, constraints) in checks() {
+        db.set_check_constraints(relvar, constraints)?;
+    }
+    Ok(())
+}
+
+fn count_by_player_exceeds(
+    restrict: Option<ConstraintExpression>,
+    relvar: &str,
+    limit: u32,
+) -> Query {
+    let base = Query::scan(relvar);
+    let base = match restrict {
+        Some(expr) => base.restrict(expr),
+        None => base,
+    };
+    base.summarize(vec!["player_id"], vec![Aggregation::count("pieces")])
+        .restrict(ConstraintExpression::Cmp {
+            left: "pieces".to_string(),
+            op: CmpOp::Gt,
+            right: ValueOrRef::Value(ScalarValue::Int(i64::from(limit))),
+        })
+}
+
+fn kind_is(kind: BuildingKind) -> ConstraintExpression {
+    ConstraintExpression::Cmp {
+        left: "kind".to_string(),
+        op: CmpOp::Eq,
+        right: ValueOrRef::Value(ScalarValue::String(kind.name().to_string())),
+    }
+}
+
+fn card_ids(relvar: &str) -> Query {
+    Query::scan(relvar).project(vec!["card_id"])
+}
+
+/// The declarative assertions: stored in Relvar's catalog, so a reopened
+/// save enforces them with no re-registration.
+#[must_use]
+#[allow(clippy::too_many_lines)] // a list of independent assertions
+pub fn declarative_assertions() -> Vec<DeclarativeAssertion> {
+    let occupied = || Query::scan(n::BUILDING).project(vec!["vertex_id"]);
+    vec![
+        DeclarativeAssertion::new(
+            "distance_rule",
+            "No two buildings stand on neighbouring corners",
+            AssertionCondition::IsEmpty(
+                occupied()
+                    .join(Query::scan(n::NEIGHBOR))
+                    .join(occupied().rename(vec![("vertex_id", "neighbor_id")])),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "one_storm",
+            "The storm is over exactly one hex",
+            AssertionCondition::Cardinality {
+                query: Query::scan(n::STORM),
+                comparison: CmpOp::Eq,
+                value: 1,
+            },
+        ),
+        DeclarativeAssertion::new(
+            "one_game",
+            "There is exactly one turn state",
+            AssertionCondition::Cardinality {
+                query: Query::scan(n::GAME),
+                comparison: CmpOp::Eq,
+                value: 1,
+            },
+        ),
+        DeclarativeAssertion::new(
+            "one_winner",
+            "At most one player wins",
+            AssertionCondition::Cardinality {
+                query: Query::scan(n::WINNER),
+                comparison: CmpOp::Le,
+                value: 1,
+            },
+        ),
+        DeclarativeAssertion::new(
+            "outpost_limit",
+            "Nobody has more than 5 outposts on the board",
+            AssertionCondition::IsEmpty(count_by_player_exceeds(
+                Some(kind_is(BuildingKind::Outpost)),
+                n::BUILDING,
+                cost::OUTPOSTS_PER_PLAYER,
+            )),
+        ),
+        DeclarativeAssertion::new(
+            "citadel_limit",
+            "Nobody has more than 4 citadels on the board",
+            AssertionCondition::IsEmpty(count_by_player_exceeds(
+                Some(kind_is(BuildingKind::Citadel)),
+                n::BUILDING,
+                cost::CITADELS_PER_PLAYER,
+            )),
+        ),
+        DeclarativeAssertion::new(
+            "causeway_limit",
+            "Nobody has more than 15 causeways on the board",
+            AssertionCondition::IsEmpty(count_by_player_exceeds(
+                None,
+                n::CAUSEWAY,
+                cost::CAUSEWAYS_PER_PLAYER,
+            )),
+        ),
+        DeclarativeAssertion::new(
+            "every_charter_somewhere",
+            "Every charter is in the deck, held or played",
+            AssertionCondition::Equal(
+                card_ids(n::DECK)
+                    .union(card_ids(n::HELD))
+                    .union(card_ids(n::PLAYED)),
+                card_ids(n::CHARTER),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "deck_and_hands_disjoint",
+            "No charter is both in the deck and held",
+            AssertionCondition::IsEmpty(card_ids(n::DECK).intersect(card_ids(n::HELD))),
+        ),
+        DeclarativeAssertion::new(
+            "deck_and_played_disjoint",
+            "No charter is both in the deck and played",
+            AssertionCondition::IsEmpty(card_ids(n::DECK).intersect(card_ids(n::PLAYED))),
+        ),
+        DeclarativeAssertion::new(
+            "held_and_played_disjoint",
+            "No charter is both held and played",
+            AssertionCondition::IsEmpty(card_ids(n::HELD).intersect(card_ids(n::PLAYED))),
+        ),
+        DeclarativeAssertion::new(
+            "hands_name_seated_players",
+            "Every player has a hand row for every resource",
+            AssertionCondition::Equal(
+                Query::scan(n::HAND).project(vec!["player_id", "resource"]),
+                Query::scan(n::PLAYER)
+                    .project(vec!["player_id"])
+                    .join(Query::scan(n::RESOURCE)),
+            ),
+        ),
+    ]
+}
+
+/// Name of the resource-conservation assertion.
+pub const CONSERVATION: &str = "resources_conserved";
+/// Name of the causeway-connectivity assertion.
+pub const CONNECTIVITY: &str = "causeways_connected";
+
+/// Every resource: bank plus all hands is the starting supply.
+fn conserved<E: StorageEngine>(db: &Database<E>) -> Result<bool> {
+    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+    for t in db.query(n::BANK)?.tuples() {
+        *totals
+            .entry(get_text(t, "resource")?.to_string())
+            .or_default() += get_int(t, "amount")?;
+    }
+    for t in db.query(n::HAND)?.tuples() {
+        *totals
+            .entry(get_text(t, "resource")?.to_string())
+            .or_default() += get_int(t, "amount")?;
+    }
+    Ok(totals.len() == Resource::ALL.len()
+        && totals
+            .values()
+            .all(|&v| v == i64::from(cost::BANK_PER_RESOURCE)))
+}
+
+/// Every causeway is reachable along its owner's causeways from one of its
+/// owner's buildings.
+///
+/// (A causeway may only be *built* from a corner nobody else holds, but an
+/// opponent's later outpost on a corner of an existing network does not
+/// disconnect it: it only breaks the network's length for the Grand
+/// Causeway. So the invariant ignores who holds the corners.)
+fn connected<E: StorageEngine>(db: &Database<E>) -> Result<bool> {
+    let mut ends: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+    for t in db.query(n::EDGE)?.tuples() {
+        ends.insert(get_int(t, "edge_id")?, (get_int(t, "a")?, get_int(t, "b")?));
+    }
+    let mut owner_at: BTreeMap<i64, i64> = BTreeMap::new();
+    for t in db.query(n::BUILDING)?.tuples() {
+        owner_at.insert(get_int(t, "vertex_id")?, get_int(t, "player_id")?);
+    }
+    let mut roads: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for t in db.query(n::CAUSEWAY)?.tuples() {
+        roads
+            .entry(get_int(t, "player_id")?)
+            .or_default()
+            .push(get_int(t, "edge_id")?);
+    }
+    for (player, edges) in roads {
+        let mut reached: BTreeSet<i64> = owner_at
+            .iter()
+            .filter(|&(_, &p)| p == player)
+            .map(|(&v, _)| v)
+            .collect();
+        let mut remaining: Vec<(i64, i64)> =
+            edges.iter().filter_map(|e| ends.get(e).copied()).collect();
+        if remaining.len() != edges.len() {
+            return Ok(false);
+        }
+        // Grow the network one causeway at a time.
+        loop {
+            let before = remaining.len();
+            remaining.retain(|&(a, b)| {
+                let joins = reached.contains(&a) || reached.contains(&b);
+                if joins {
+                    reached.insert(a);
+                    reached.insert(b);
+                }
+                !joins
+            });
+            if remaining.is_empty() {
+                break;
+            }
+            if remaining.len() == before {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The closure assertions: rules a query condition cannot express.
+///
+/// Relvar stores only their names: a reopened save must register them again
+/// before it accepts any change (see [`register_closure_assertions`]).
+#[must_use]
+pub fn closure_assertions<E: StorageEngine>() -> Vec<DatabaseAssertion<E>> {
+    vec![
+        DatabaseAssertion::new(
+            CONSERVATION,
+            "Bank plus hands always hold 19 of each resource",
+            |db: &mut Database<E>| conserved(db).unwrap_or(false),
+        ),
+        DatabaseAssertion::new(
+            CONNECTIVITY,
+            "Every causeway connects to its owner's network",
+            |db: &mut Database<E>| connected(db).unwrap_or(false),
+        ),
+    ]
+}
+
+/// Installs every assertion on a freshly populated database.
+///
+/// # Errors
+///
+/// Any error Relvar reports, including a violation by the initial state.
+pub fn install_assertions<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
+    for a in declarative_assertions() {
+        db.add_declarative_assertion(a)?;
+    }
+    for a in closure_assertions::<E>() {
+        db.add_assertion(a)?;
+    }
+    Ok(())
+}
+
+/// Registers the closure assertions a reopened save names but has not yet
+/// registered. (Declarative assertions come back from the catalog by
+/// themselves.)
+///
+/// # Errors
+///
+/// Any error Relvar reports, including a violation by the stored state.
+pub fn register_closure_assertions<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
+    let missing = db.unregistered_assertions();
+    for a in closure_assertions::<E>() {
+        if missing.iter().any(|m| m == a.name()) {
+            db.add_assertion(a)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads one count per resource from a `{resource, amount}`-shaped relation.
+///
+/// # Errors
+///
+/// [`crate::GameError::Corrupt`] if a tuple names an unknown resource.
+pub fn bundle_from(rel: &relvar::Relation) -> Result<crate::domain::Bundle> {
+    let mut bundle = crate::domain::Bundle::EMPTY;
+    for t in rel.tuples() {
+        let name = get_text(t, "resource")?;
+        let resource = Resource::parse(name)
+            .filter(|r| r.name() == name)
+            .ok_or_else(|| crate::GameError::Corrupt(format!("unknown resource {name}")))?;
+        bundle[resource] += get_count(t, "amount")?;
+    }
+    Ok(bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relvar::InMemoryEngine;
+
+    #[test]
+    fn every_relvar_has_a_heading() {
+        for name in relvar_names() {
+            assert!(heading(name).heading().degree() > 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn schema_creates_cleanly() {
+        let mut db = Database::new(InMemoryEngine::new());
+        create(&mut db).unwrap();
+        assert_eq!(db.list_relvars().len(), DEFS.len());
+    }
+
+    #[test]
+    fn foreign_keys_reference_earlier_relvars() {
+        // Creation order matters for readability, and every target exists.
+        let names = relvar_names();
+        for d in DEFS {
+            for (_, target, _) in d.foreign_keys {
+                assert!(names.contains(target), "{} -> {target}", d.name);
+            }
+        }
+    }
+}
