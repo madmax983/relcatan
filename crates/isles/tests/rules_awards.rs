@@ -207,6 +207,32 @@ fn a_broken_holder_still_tied_for_longest_keeps_it() {
 }
 
 #[test]
+fn opponents_at_both_ends_do_not_break_a_causeway() {
+    // P1 holds outposts at both ends of P0's line, with nothing in between:
+    // a causeway is broken only where an opponent stands inside it, so all
+    // five segments count and earn the Grand Causeway.
+    let geo = Geo::new(SEED);
+    let mut room = Room::default();
+    let path = room.line(&geo, 5);
+    let mut game = Scenario::new(SEED, 2)
+        .outpost(path[2], P0)
+        .outpost(path[0], P1)
+        .outpost(path[5], P1)
+        .path(&geo, P0, &path[..=4])
+        .hand(P0, plenty(3))
+        .build();
+    let edges = geo.path_edges(&path);
+    assert_eq!(game.longest_causeways().unwrap()[&P0], 4);
+    let events = ok(&mut game, P0, &Action::BuildCauseway(edges[4]));
+    assert_eq!(game.longest_causeways().unwrap()[&P0], 5);
+    assert_eq!(
+        award_events(&events),
+        vec![(Award::GrandCauseway, Some(P0))]
+    );
+    assert_eq!(game.awards().unwrap()[&Award::GrandCauseway], P0);
+}
+
+#[test]
 fn own_outposts_do_not_break_a_causeway() {
     let geo = Geo::new(SEED);
     let mut room = Room::default();

@@ -85,8 +85,10 @@ Every reference in the diagram is a foreign key, checked by Relvar.
 ## Constraints
 
 **CHECK constraints** (per tuple): hand, bank and discard amounts are never
-negative; dice are 1 to 6; tokens are 2 to 12 and never 7; building, seat and
-charter kinds are known names.
+negative; dice are 1 to 6; tokens are 2 to 12 and never 7; resources,
+terrains, awards, phases and building, seat and charter kinds are known
+names; the turn number, setup step and free causeways left are never
+negative.
 
 **Database assertions** (the Golden Rule, RM Prescription 23) are checked
 after every statement, on the state the statement would produce. A violated
@@ -104,13 +106,23 @@ assertion rolls the statement back.
 | `every_charter_somewhere` | declarative | `DECK{card_id} UNION HELD{card_id} UNION PLAYED{card_id} = CHARTER{card_id}` |
 | `deck_and_hands_disjoint`, `deck_and_played_disjoint`, `held_and_played_disjoint` | declarative | pairwise `IS_EMPTY(A{card_id} INTERSECT B{card_id})` |
 | `hands_name_seated_players` | declarative | `HAND{player_id, resource} = PLAYER{player_id} JOIN RESOURCE` |
+| `dice_only_once_rolled` | declarative | `IS_EMPTY(DICE JOIN (GAME WHERE NOT rolled))` |
+| `rolled_turn_has_dice` | declarative | `IS_EMPTY((GAME WHERE rolled) NOT MATCHING DICE)` |
+| `roll_phase_not_rolled` | declarative | `IS_EMPTY(GAME WHERE phase = roll AND rolled)` |
+| `winner_only_when_over`, `over_has_a_winner` | declarative | `IS_EMPTY(WINNER JOIN (GAME WHERE phase <> over))`, `IS_EMPTY((GAME WHERE phase = over) NOT MATCHING WINNER)` |
+| `discards_only_in_discard_phase`, `discard_phase_has_discards` | declarative | likewise for `DISCARD_DUE` and the discard phase |
+| `free_causeways_only_in_their_phase` | declarative | `IS_EMPTY(GAME WHERE phase <> free causeways AND free_causeways <> 0)` |
 | `resources_conserved` | closure | bank plus all hands hold 19 of each resource |
 | `causeways_connected` | closure | every causeway reaches one of its owner's buildings along its owner's causeways |
 
 Declarative assertions are stored in Relvar's catalog and come back with a
 saved game. Closure assertions are Rust predicates; Relvar stores only their
 names and refuses every change to a reopened game until they are registered
-again, which `Game::resume` does.
+again. `Game::resume` calls `schema::reconcile`, which registers them, adds
+any assertion the save's catalog lacks (a save from an older version, or
+one interrupted while it was being created) and re-applies the CHECK
+constraints, so every save is held to the current schema. A save missing a
+relvar or its turn state is refused as incomplete.
 
 ## Questions as queries
 

@@ -1,7 +1,8 @@
 //! `cargo xtask <task>`: the Tuple Isles CI, runnable locally.
 //!
-//! - `cargo xtask ci`: format check, clippy (warnings denied) and the
-//!   release test suite, the same commands as the CI jobs.
+//! - `cargo xtask ci`: format check, clippy (warnings denied), the
+//!   release test suite and rustdoc (warnings denied), the same commands as
+//!   the CI jobs.
 //! - `cargo xtask verus`: rejects trusted escape hatches in `verify/verus/`,
 //!   then checks the kernel proofs with the pinned Verus release
 //!   (downloaded into `target/verus/<version>` on first use; set `VERUS` to
@@ -28,7 +29,8 @@ const USAGE: &str = "\
 usage: cargo xtask <task> [--dry-run]
 
 tasks:
-  ci        cargo fmt --check, clippy -D warnings, cargo test --release
+  ci        cargo fmt --check, clippy -D warnings, cargo test --release,
+            cargo doc (warnings denied)
   verus     check the kernel proofs in verify/verus with the pinned Verus
             (VERUS=<path> uses a local binary instead of downloading one)
   coverage  line coverage with cargo llvm-cov, failing below 85%
@@ -95,6 +97,7 @@ fn ci_steps() -> Vec<Step> {
             "warnings",
         ]),
         Step::cargo(&["test", "--workspace", "--release"]),
+        Step::cargo(&["doc", "--workspace", "--no-deps"]).env("RUSTDOCFLAGS", "-D warnings"),
     ]
 }
 
@@ -211,13 +214,14 @@ mod tests {
     }
 
     #[test]
-    fn ci_runs_fmt_clippy_and_release_tests() {
+    fn ci_runs_fmt_clippy_release_tests_and_docs() {
         assert_eq!(
             lines(&ci_steps()),
             [
                 "cargo fmt --all -- --check",
                 "cargo clippy --workspace --all-targets -- -D warnings",
                 "cargo test --workspace --release",
+                "RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps",
             ]
         );
     }

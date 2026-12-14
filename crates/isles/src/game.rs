@@ -349,25 +349,22 @@ impl<E: StorageEngine> Game<E> {
     }
 
     /// Reopens a saved game, registering again the assertions Relvar can
-    /// only store by name.
+    /// only store by name and adding any constraint the save lacks (see
+    /// [`schema::reconcile`]).
     ///
     /// # Errors
     ///
-    /// A database error if the engine holds no game or the stored state
-    /// breaks an assertion.
+    /// [`GameError::Corrupt`] if the engine holds no game or only part of
+    /// one; a database error if the stored state breaks a constraint.
     pub fn resume(engine: E) -> Result<Self> {
-        let mut db = Database::new(engine);
-        if !db.relvar_exists(n::GAME) {
-            return Err(GameError::Corrupt("no game is stored here".to_string()));
-        }
-        schema::register_closure_assertions(&mut db)?;
-        Ok(Self { db })
+        Self::from_database(Database::new(engine))
     }
 
     /// Wraps a database that already holds a game (for example, one taken
     /// out with [`Game::into_database`] and changed with relational
-    /// assignments in a test), registering again any closure assertion it
-    /// names. Every constraint still applies to whatever was changed.
+    /// assignments in a test), reconciling its constraints as
+    /// [`Game::resume`] does. Every constraint still applies to whatever was
+    /// changed.
     ///
     /// # Errors
     ///
@@ -376,7 +373,20 @@ impl<E: StorageEngine> Game<E> {
         if !db.relvar_exists(n::GAME) {
             return Err(GameError::Corrupt("no game is stored here".to_string()));
         }
-        schema::register_closure_assertions(&mut db)?;
+        if let Some(name) = schema::relvar_names()
+            .into_iter()
+            .find(|name| !db.relvar_exists(name))
+        {
+            return Err(GameError::Corrupt(format!(
+                "the stored game is incomplete (no {name} relvar)"
+            )));
+        }
+        if db.query(n::GAME)?.cardinality() != 1 {
+            return Err(GameError::Corrupt(
+                "the stored game is incomplete (no turn state)".to_string(),
+            ));
+        }
+        schema::reconcile(&mut db)?;
         Ok(Self { db })
     }
 
@@ -650,17 +660,22 @@ fn initial_state(island: &Island, config: &Config) -> Result<Vec<(&'static str, 
     put(n::CAUSEWAY, Vec::new())?;
     put(n::STORM, vec![row(&[int("tile_id", island.dunes().0)])?])?;
 
-    // The deck: card ids in a fixed order of kinds, shuffled into positions
-    // by a generator derived from the seed.
-    let cards: Vec<(CardId, CharterKind)> = CharterKind::ALL
+    // The deck: the charter kinds shuffled by a generator derived from the
+    // seed, then numbered in deck order, so a card's id says nothing about
+    // its kind (players may see ids, such as the size of the deck, but not
+    // kinds they have not been shown).
+    let mut kinds: Vec<CharterKind> = CharterKind::ALL
         .iter()
         .flat_map(|&k| std::iter::repeat_n(k, k.copies() as usize))
+        .collect();
+    // The same generator, carried on, is the game's dice and raids.
+    let mut rng = Rng::new(config.seed);
+    rng.shuffle(&mut kinds);
+    let cards: Vec<(CardId, CharterKind)> = kinds
+        .into_iter()
         .enumerate()
         .map(|(i, k)| (CardId(i as i64), k))
         .collect();
-    let mut rng = Rng::new(config.seed);
-    let mut order: Vec<usize> = (0..cards.len()).collect();
-    rng.shuffle(&mut order);
     put(
         n::CHARTER,
         cards
@@ -670,10 +685,9 @@ fn initial_state(island: &Island, config: &Config) -> Result<Vec<(&'static str, 
     )?;
     put(
         n::DECK,
-        order
+        cards
             .iter()
-            .enumerate()
-            .map(|(pos, &i)| row(&[int("card_id", cards[i].0.0), int("position", pos as i64)]))
+            .map(|(id, _)| row(&[int("card_id", id.0), int("position", id.0)]))
             .collect::<Result<_>>()?,
     )?;
     for name in [

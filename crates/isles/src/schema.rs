@@ -25,7 +25,8 @@ use relvar::constraints::{
 };
 use relvar::{Database, Query, RelationType, ScalarType, ScalarValue, StorageEngine};
 
-use crate::domain::{BuildingKind, CharterKind, Resource, cost};
+use crate::action::Phase;
+use crate::domain::{Award, BuildingKind, CharterKind, Resource, Terrain, cost};
 use crate::error::{AlgebraExt, Result};
 use crate::rel::{get_count, get_int, get_text, relation_type};
 
@@ -363,12 +364,9 @@ fn def(name: &str) -> Option<&'static Def> {
     DEFS.iter().find(|d| d.name == name)
 }
 
-/// The heading of relvar `name`.
-///
-/// # Panics
-///
-/// Never for the names in [`names`]; any other name is a programming error
-/// caught by the tests (every name used by the engine is one of them).
+/// The heading of relvar `name`: the empty heading (degree 0) for a name
+/// that is not one of [`names`]. Every name the engine uses is one of them,
+/// and a test checks that each has a non-empty heading.
 #[must_use]
 pub fn heading(name: &str) -> RelationType {
     let attrs: Vec<(&str, ScalarType)> = def(name)
@@ -427,6 +425,9 @@ fn between(name: &str, attr: &str, lo: i64, hi: i64) -> CheckConstraint {
 fn checks() -> Vec<(&'static str, CheckConstraints)> {
     let resources: Vec<&str> = Resource::ALL.iter().map(|r| r.name()).collect();
     let charters: Vec<&str> = CharterKind::ALL.iter().map(|k| k.name()).collect();
+    let terrains: Vec<&str> = Terrain::ALL.iter().map(|t| t.name()).collect();
+    let awards: Vec<&str> = Award::ALL.iter().map(|a| a.name()).collect();
+    let phases: Vec<&str> = Phase::ALL.iter().map(|p| p.name()).collect();
     vec![
         (
             n::RESOURCE,
@@ -489,9 +490,19 @@ fn checks() -> Vec<(&'static str, CheckConstraints)> {
             CheckConstraints::new().with_constraint(ge_zero("discard_non_negative", "amount")),
         ),
         (
+            n::TILE,
+            CheckConstraints::new().with_constraint(one_of("known_terrain", "terrain", &terrains)),
+        ),
+        (
+            n::AWARD,
+            CheckConstraints::new().with_constraint(one_of("known_award", "award", &awards)),
+        ),
+        (
             n::GAME,
             CheckConstraints::new()
+                .with_constraint(one_of("known_phase", "phase", &phases))
                 .with_constraint(ge_zero("turn_non_negative", "turn"))
+                .with_constraint(ge_zero("setup_step_non_negative", "setup_step"))
                 .with_constraint(ge_zero("free_causeways_non_negative", "free_causeways")),
         ),
     ]
@@ -551,6 +562,95 @@ fn kind_is(kind: BuildingKind) -> ConstraintExpression {
         op: CmpOp::Eq,
         right: ValueOrRef::Value(ScalarValue::String(kind.name().to_string())),
     }
+}
+
+fn attr_is(attr: &str, op: CmpOp, value: ScalarValue) -> ConstraintExpression {
+    ConstraintExpression::Cmp {
+        left: attr.to_string(),
+        op,
+        right: ValueOrRef::Value(value),
+    }
+}
+
+/// `GAME` restricted to the turn states in `phase` (or, with `CmpOp::Ne`,
+/// outside it).
+fn game_in(op: CmpOp, phase: Phase) -> Query {
+    Query::scan(n::GAME).restrict(attr_is(
+        "phase",
+        op,
+        ScalarValue::String(phase.name().to_string()),
+    ))
+}
+
+fn rolled_is(rolled: bool) -> ConstraintExpression {
+    attr_is("rolled", CmpOp::Eq, ScalarValue::Bool(rolled))
+}
+
+/// The assertions tying the turn state in `GAME` to the relvars that only
+/// exist in some phases: `DICE`, `WINNER` and `DISCARD_DUE`.
+fn turn_state_assertions() -> Vec<DeclarativeAssertion> {
+    vec![
+        DeclarativeAssertion::new(
+            "dice_only_once_rolled",
+            "The dice are on the table only after the turn's roll",
+            AssertionCondition::IsEmpty(
+                Query::scan(n::DICE).join(Query::scan(n::GAME).restrict(rolled_is(false))),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "rolled_turn_has_dice",
+            "A turn that has rolled shows its dice",
+            AssertionCondition::IsEmpty(
+                Query::scan(n::GAME)
+                    .restrict(rolled_is(true))
+                    .not_matching(Query::scan(n::DICE)),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "roll_phase_not_rolled",
+            "The roll phase waits for a roll that has not happened",
+            AssertionCondition::IsEmpty(game_in(CmpOp::Eq, Phase::Roll).restrict(rolled_is(true))),
+        ),
+        DeclarativeAssertion::new(
+            "winner_only_when_over",
+            "A winner is named only once the game is over",
+            AssertionCondition::IsEmpty(
+                Query::scan(n::WINNER).join(game_in(CmpOp::Ne, Phase::Over)),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "over_has_a_winner",
+            "A game that is over has a winner",
+            AssertionCondition::IsEmpty(
+                game_in(CmpOp::Eq, Phase::Over).not_matching(Query::scan(n::WINNER)),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "discards_only_in_discard_phase",
+            "Discards are owed only in the discard phase",
+            AssertionCondition::IsEmpty(
+                Query::scan(n::DISCARD_DUE).join(game_in(CmpOp::Ne, Phase::Discard)),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "discard_phase_has_discards",
+            "The discard phase waits on someone who owes a discard",
+            AssertionCondition::IsEmpty(
+                game_in(CmpOp::Eq, Phase::Discard).not_matching(Query::scan(n::DISCARD_DUE)),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "free_causeways_only_in_their_phase",
+            "Free causeways are owed only in the free causeways phase",
+            AssertionCondition::IsEmpty(
+                game_in(CmpOp::Ne, Phase::FreeCauseways).restrict(attr_is(
+                    "free_causeways",
+                    CmpOp::Ne,
+                    ScalarValue::Int(0),
+                )),
+            ),
+        ),
+    ]
 }
 
 fn card_ids(relvar: &str) -> Query {
@@ -663,6 +763,9 @@ pub fn declarative_assertions() -> Vec<DeclarativeAssertion> {
             ),
         ),
     ]
+    .into_iter()
+    .chain(turn_state_assertions())
+    .collect()
 }
 
 /// Name of the resource-conservation assertion.
@@ -748,7 +851,7 @@ fn connected<E: StorageEngine>(db: &Database<E>) -> Result<bool> {
 /// The closure assertions: rules a query condition cannot express.
 ///
 /// Relvar stores only their names: a reopened save must register them again
-/// before it accepts any change (see [`register_closure_assertions`]).
+/// before it accepts any change (see [`reconcile`]).
 #[must_use]
 pub fn closure_assertions<E: StorageEngine>() -> Vec<DatabaseAssertion<E>> {
     vec![
@@ -780,17 +883,45 @@ pub fn install_assertions<E: StorageEngine>(db: &mut Database<E>) -> Result<()> 
     Ok(())
 }
 
-/// Registers the closure assertions a reopened save names but has not yet
-/// registered. (Declarative assertions come back from the catalog by
-/// themselves.)
+/// Brings a reopened save's constraints up to this version's schema.
+///
+/// Registers the closure assertions the save names (Relvar stores only
+/// their names), adds every assertion the save's catalog lacks (a save
+/// written by an older version, or one interrupted while it was created),
+/// and re-applies the CHECK constraints.
 ///
 /// # Errors
 ///
 /// Any error Relvar reports, including a violation by the stored state.
-pub fn register_closure_assertions<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
-    let missing = db.unregistered_assertions();
+pub fn reconcile<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
+    // Relvar refuses every other change while a named closure assertion is
+    // unregistered, so these come first.
+    let unregistered = db.unregistered_assertions();
     for a in closure_assertions::<E>() {
-        if missing.iter().any(|m| m == a.name()) {
+        if unregistered.iter().any(|m| m == a.name()) {
+            db.add_assertion(a)?;
+        }
+    }
+    for (relvar, constraints) in checks() {
+        db.set_check_constraints(relvar, constraints)?;
+    }
+    let declared: BTreeSet<String> = db
+        .declarative_assertions()
+        .iter()
+        .map(|a| a.name().to_string())
+        .collect();
+    for a in declarative_assertions() {
+        if !declared.contains(a.name()) {
+            db.add_declarative_assertion(a)?;
+        }
+    }
+    let registered: BTreeSet<String> = db
+        .assertions()
+        .iter()
+        .map(|a| a.name().to_string())
+        .collect();
+    for a in closure_assertions::<E>() {
+        if !registered.contains(a.name()) {
             db.add_assertion(a)?;
         }
     }

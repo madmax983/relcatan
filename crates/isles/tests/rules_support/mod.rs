@@ -731,6 +731,15 @@ impl Scenario {
                 .map(|&(p, k)| row(&[int("player_id", p.0), int("amount", i64::from(k))]).unwrap())
                 .collect(),
         ));
+        // A turn that has rolled shows its dice (any roll but a seven will do).
+        out.push(rel(
+            n::DICE,
+            if self.rolled {
+                vec![dice_row(2, 4)]
+            } else {
+                Vec::new()
+            },
+        ));
         let setup = matches!(self.phase, Phase::SetupOutpost | Phase::SetupCauseway);
         let rng = self.rng.unwrap_or_else(|| state.rng.state());
         out.push(rel(
@@ -787,13 +796,28 @@ pub fn game_row(s: &isles::TurnState) -> Tuple {
     .unwrap()
 }
 
-/// Changes the turn state directly (for example, so the next roll is known).
+/// The `DICE` tuple of a roll.
+pub fn dice_row(d1: i64, d2: i64) -> Tuple {
+    row(&[int("game_id", 1), int("d1", d1), int("d2", d2)]).unwrap()
+}
+
+/// Changes the turn state directly (for example, so the next roll is known),
+/// keeping `DICE` in step with `rolled`.
 pub fn set_state(game: G, f: impl FnOnce(&mut isles::TurnState)) -> G {
     let mut s = game.turn_state().unwrap();
     f(&mut s);
+    let dice: Vec<Tuple> = match (s.rolled, game.dice().unwrap()) {
+        (false, _) => Vec::new(),
+        (true, Some((d1, d2))) => vec![dice_row(i64::from(d1), i64::from(d2))],
+        (true, None) => vec![dice_row(2, 4)],
+    };
     edit(game, |db| {
         let new = relation(heading(n::GAME), [game_row(&s)]).unwrap();
-        db.multiple_assign([(n::GAME, Assignment::Replace(new))])
+        let dice = relation(heading(n::DICE), dice).unwrap();
+        db.multiple_assign([
+            (n::GAME, Assignment::Replace(new)),
+            (n::DICE, Assignment::Replace(dice)),
+        ])
     })
     .unwrap()
 }
