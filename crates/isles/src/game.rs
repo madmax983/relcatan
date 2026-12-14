@@ -364,6 +364,22 @@ impl<E: StorageEngine> Game<E> {
         Ok(Self { db })
     }
 
+    /// Wraps a database that already holds a game (for example, one taken
+    /// out with [`Game::into_database`] and changed with relational
+    /// assignments in a test), registering again any closure assertion it
+    /// names. Every constraint still applies to whatever was changed.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Game::resume`].
+    pub fn from_database(mut db: Database<E>) -> Result<Self> {
+        if !db.relvar_exists(n::GAME) {
+            return Err(GameError::Corrupt("no game is stored here".to_string()));
+        }
+        schema::register_closure_assertions(&mut db)?;
+        Ok(Self { db })
+    }
+
     /// Read access to the underlying database, for ad-hoc relational queries.
     #[must_use]
     pub const fn database(&self) -> &Database<E> {
