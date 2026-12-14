@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+/saves
+*.profraw
+lcov.info
+/.claude/

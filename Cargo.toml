@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = ["crates/isles", "crates/isles-cli", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/madmax983/relcatan"
+rust-version = "1.88"
+
+[workspace.dependencies]
+# The relational engine every piece of game state lives in. Pinned to a
+# trunk commit so builds are reproducible; bump deliberately.
+relvar = { git = "https://github.com/madmax983/relvar", rev = "81978afdd92dad095978adba0ad9b0bf31d05ab8" }
+thiserror = "2"
+anyhow = "1"
+proptest = "1"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3"
+
+isles = { path = "crates/isles" }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+# Board sizes, piece counts and dice are tiny; the casts between them are
+# checked by construction (see kernel.rs) and the lints would only add noise.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+module_name_repetitions = "allow"
+cast_precision_loss = "allow"
