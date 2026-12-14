@@ -12,7 +12,65 @@ built-in bots, with friends in hotseat, or watch the bots play each other.
 Tuple Isles is an original game in the hex-island trading genre: see
 [the rules](docs/rules.md).
 
-<!-- CLI-USAGE -->
+## Play
+
+You need a Rust toolchain (1.88 or newer).
+
+```bash
+cargo run --release -p isles-cli
+```
+
+That starts a game for one human ("You") against three bots on a random
+island. Some variations:
+
+```bash
+cargo run --release -p isles-cli -- --seed 42 --players "Ada:human,Bo:human,Rook:bot"
+```
+
+```bash
+cargo run --release -p isles-cli -- --save my-game
+```
+
+```bash
+cargo run --release -p isles-cli -- load my-game
+```
+
+```bash
+cargo run --release -p isles-cli -- watch --seed 7 --delay 200
+```
+
+- `--players` lists two to four seats in turn order; several humans play
+  hotseat on one terminal.
+- `--save DIR` keeps the game in a Relvar database in `DIR`. Every move is
+  durable the moment it is made, and `load DIR` resumes it.
+- `watch` lets the bots play a whole game.
+
+At the prompt, `moves` lists every legal move with a number: type the
+number, or the command itself (`build outpost 13`, `road 51`, `roll`,
+`trade clay for grain`, `offer Rook 1 clay for 1 salt`, `play warden`,
+`end`, ...). `board`, `hand` and `scores` show the state; `help` lists
+everything. Because the game *is* a database, `relvars` and
+`query BUILDING` show you the relvars behind the board.
+
+```text
+                  0 2:ti  1       2
+                /   \   /   \   /   \
+              3   #0  4   #1  5   #2  6
+              | dunes |claypit| marsh |
+        2:gr  |       |   11  |   5   |  3:1
+              |       |   ••  |  •••• |
+              7 STORM 8       9      10
+            /   \   /   \   /   \   /   \
+         11   #3 12   #4 13   #5 14   #6 15
+          | marsh | hills | forest| forest|
+          |   10  |   8   |   4   |   8   |
+          |  •••  | ••••• |  •••  | ••••• |
+     3:1 16      17      18      19      20 2:cl
+```
+
+Hexes show their id (`#5`), terrain, number token and its odds (dots);
+corners and sides carry the ids you build on, and harbors sit on the coast.
+
 
 ## Why build a game on a relational database?
 
