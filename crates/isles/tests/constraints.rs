@@ -518,6 +518,173 @@ fn unknown_building_kinds_and_bad_dice_are_refused() {
     );
 }
 
+// ---- the turn state -----------------------------------------------------------------
+
+/// Replaces the `GAME` tuple with `game`'s turn state changed by `f`.
+fn replace_turn(
+    db: &mut Db,
+    game_row: Tuple,
+    f: impl FnOnce(&mut Tuple),
+) -> Result<(), DatabaseError> {
+    let mut t = game_row;
+    f(&mut t);
+    db.multiple_assign([(n::GAME, Assignment::Replace(one(n::GAME, t)))])
+}
+
+fn turn_row(game: &G) -> Tuple {
+    rules_support::game_row(&game.turn_state().unwrap())
+}
+
+fn set(t: &mut Tuple, attr: &str, v: ScalarValue) {
+    t.set(attr.to_string(), v).unwrap();
+}
+
+fn check_violation(err: &DatabaseError) {
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::CheckConstraintViolation(_))
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn dice_are_shown_only_once_the_turn_has_rolled() {
+    // After setup the first turn waits for its roll: no dice yet.
+    let err = rejects(set_up(), |db| {
+        insert(db, n::DICE, rules_support::dice_row(3, 4))
+    });
+    assertion(&err, "dice_only_once_rolled");
+}
+
+#[test]
+fn a_rolled_turn_shows_its_dice() {
+    let game = set_up();
+    let row = turn_row(&game);
+    let err = rejects(game, |db| {
+        replace_turn(db, row, |t| {
+            set(t, "phase", ScalarValue::String("main".into()));
+            set(t, "rolled", ScalarValue::Bool(true));
+        })
+    });
+    assertion(&err, "rolled_turn_has_dice");
+}
+
+#[test]
+fn the_roll_phase_has_not_rolled() {
+    let game = set_up();
+    let row = turn_row(&game);
+    let err = rejects(game, |db| {
+        insert(db, n::DICE, rules_support::dice_row(3, 4))?;
+        replace_turn(db, row, |t| set(t, "rolled", ScalarValue::Bool(true)))
+    });
+    // The two statements are separate: the first is already refused.
+    assertion(&err, "dice_only_once_rolled");
+    let game = set_up();
+    let row = turn_row(&game);
+    let err = rejects(game, |db| {
+        let mut t = row;
+        set(&mut t, "rolled", ScalarValue::Bool(true));
+        db.multiple_assign([
+            (n::GAME, Assignment::Replace(one(n::GAME, t))),
+            (
+                n::DICE,
+                Assignment::Insert(one(n::DICE, rules_support::dice_row(3, 4))),
+            ),
+        ])
+    });
+    assertion(&err, "roll_phase_not_rolled");
+}
+
+#[test]
+fn a_winner_is_named_only_once_the_game_is_over() {
+    let err = rejects(set_up(), |db| {
+        insert(db, n::WINNER, row(&[int("player_id", 0)]).unwrap())
+    });
+    assertion(&err, "winner_only_when_over");
+    let game = set_up();
+    let turn = turn_row(&game);
+    let err = rejects(game, |db| {
+        replace_turn(db, turn, |t| {
+            set(t, "phase", ScalarValue::String("over".into()));
+        })
+    });
+    assertion(&err, "over_has_a_winner");
+}
+
+#[test]
+fn discards_are_owed_only_in_the_discard_phase() {
+    let err = rejects(set_up(), |db| {
+        insert(
+            db,
+            n::DISCARD_DUE,
+            row(&[int("player_id", 0), int("amount", 4)]).unwrap(),
+        )
+    });
+    assertion(&err, "discards_only_in_discard_phase");
+    let game = set_up();
+    let turn = turn_row(&game);
+    let err = rejects(game, |db| {
+        replace_turn(db, turn, |t| {
+            set(t, "phase", ScalarValue::String("discard".into()));
+        })
+    });
+    assertion(&err, "discard_phase_has_discards");
+}
+
+#[test]
+fn free_causeways_are_owed_only_in_their_phase() {
+    let game = set_up();
+    let row = turn_row(&game);
+    let err = rejects(game, |db| {
+        replace_turn(db, row, |t| set(t, "free_causeways", ScalarValue::Int(2)))
+    });
+    assertion(&err, "free_causeways_only_in_their_phase");
+}
+
+#[test]
+fn phases_awards_and_terrains_are_known_names() {
+    let game = set_up();
+    let turn = turn_row(&game);
+    let err = rejects(game, |db| {
+        replace_turn(db, turn, |t| {
+            set(t, "phase", ScalarValue::String("bogus".into()));
+        })
+    });
+    check_violation(&err);
+    let game = set_up();
+    let turn = turn_row(&game);
+    let err = rejects(game, |db| {
+        replace_turn(db, turn, |t| set(t, "setup_step", ScalarValue::Int(-1)))
+    });
+    check_violation(&err);
+    let err = rejects(set_up(), |db| {
+        insert(
+            db,
+            n::AWARD,
+            row(&[text("award", "bogus"), int("player_id", 0)]).unwrap(),
+        )
+    });
+    check_violation(&err);
+    let err = rejects(set_up(), |db| {
+        let tiles = db.query(n::TILE)?;
+        let lava: Vec<Tuple> = tiles
+            .tuples()
+            .map(|t| {
+                let mut t = t.clone();
+                set(&mut t, "terrain", ScalarValue::String("lava".into()));
+                t
+            })
+            .collect();
+        db.multiple_assign([(
+            n::TILE,
+            Assignment::Replace(relation(heading(n::TILE), lava).unwrap()),
+        )])
+    });
+    check_violation(&err);
+}
+
 // ---- reopened saves ---------------------------------------------------------------------
 
 #[test]
@@ -583,4 +750,54 @@ fn a_save_opened_without_the_engine_refuses_every_change() {
     let p = game.awaiting().unwrap()[0];
     let a = game.legal_actions(p).unwrap()[0].clone();
     game.apply(p, &a).unwrap();
+}
+
+#[test]
+fn a_save_missing_assertions_gets_them_back() {
+    // A save written before an assertion existed (or interrupted while it
+    // was created) is brought up to the current schema when it is resumed.
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let game = Game::create(
+            PersistentEngine::open(dir.path()).unwrap(),
+            &rules_support::config(SEED, 2),
+        )
+        .unwrap();
+        let mut db = game.into_database();
+        assert!(db.remove_assertion("one_storm").unwrap());
+        assert!(db.remove_assertion(CONSERVATION).unwrap());
+    }
+    let game = Game::resume(PersistentEngine::open(dir.path()).unwrap()).unwrap();
+    let mut db = game.into_database();
+    assert!(
+        db.declarative_assertions()
+            .iter()
+            .any(|a| a.name() == "one_storm")
+    );
+    assert!(db.assertions().iter().any(|a| a.name() == CONSERVATION));
+    // A second storm, on whichever of tiles 0 and 1 is free.
+    let tile = db.query(n::STORM).unwrap().tuples().next().unwrap().clone();
+    let free = i64::from(tile.get_typed::<i64>("tile_id") == Some(0));
+    let other = row(&[int("tile_id", free)]).unwrap();
+    let err = db
+        .multiple_assign([(n::STORM, Assignment::Insert(one(n::STORM, other)))])
+        .unwrap_err();
+    assertion(&err, "one_storm");
+}
+
+#[test]
+fn a_half_created_save_is_refused_as_incomplete() {
+    // Relvars created, but the crash came before the game was written.
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut db = Database::new(PersistentEngine::open(dir.path()).unwrap());
+        isles::schema::create(&mut db).unwrap();
+    }
+    let err = Game::resume(PersistentEngine::open(dir.path()).unwrap())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, isles::GameError::Corrupt(m) if m.contains("incomplete")),
+        "{err:?}"
+    );
 }

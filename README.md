@@ -14,7 +14,7 @@ Tuple Isles is an original game in the hex-island trading genre: see
 
 ## Play
 
-You need a Rust toolchain (1.88 or newer).
+You need a Rust toolchain (1.89 or newer).
 
 ```bash
 cargo run --release -p isles-cli

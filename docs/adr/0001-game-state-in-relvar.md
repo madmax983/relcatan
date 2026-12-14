@@ -38,11 +38,18 @@ Every fact about a game is a tuple in a relvar (see `docs/schema.md`). The
   to another) fails loudly as an assertion violation instead.
 - Persistence is free: with `relvar::PersistentEngine` every move is durable
   when it commits, and `Game::resume` continues the same game.
-- Reading state costs a query per relvar per move (about 2 ms per move in
-  release builds), fine for a turn-based game.
+- Reading state costs a query per relvar per move (about 1.5 ms per move in
+  release builds; a whole four-bot game of about 250 moves takes under half
+  a second), fine for a turn-based game. Appending to `LOG` costs time
+  linear in the log's size, because Relvar applies an insert by rewriting
+  the whole relvar; a finished game's log is about 450 tuples, so this never
+  shows. If it ever does, the fix belongs in Relvar (apply inserts as
+  deltas), not in trimming the log.
 - Relations are unordered sets. Anything shown to a player, or fed to the
   random generator, must be sorted explicitly or a resumed game diverges
   (a test caught exactly this).
 - Closure assertions (Rust predicates) cannot be stored; Relvar stores their
   names and refuses changes to a reopened game until they are registered
-  again. `Game::resume` and `Game::from_database` do this.
+  again. `Game::resume` and `Game::from_database` do this, and also add any
+  constraint the save lacks (`schema::reconcile`), so an old or
+  half-created save is held to the current schema.

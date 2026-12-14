@@ -554,6 +554,9 @@ impl<E: StorageEngine> Game<E> {
 
 /// The longest trail through `edges` (pairs of corners) using each edge at
 /// most once and never continuing through a `blocked` corner.
+///
+/// A trail may begin or end at a blocked corner (an opponent's building
+/// breaks a causeway only where it stands), but never pass through one.
 #[must_use]
 pub fn longest_trail(edges: &[(i64, i64)], blocked: &dyn Fn(i64) -> bool) -> u32 {
     fn walk(
@@ -590,15 +593,10 @@ pub fn longest_trail(edges: &[(i64, i64)], blocked: &dyn Fn(i64) -> bool) -> u32
     let mut used = vec![false; edges.len()];
     corners
         .into_iter()
-        .map(|start| {
-            // A trail may end at a blocked corner but not start through one:
-            // starting there is the same as ending there, so it is covered.
-            if blocked(start) {
-                0
-            } else {
-                walk(start, edges, &mut used, blocked)
-            }
-        })
+        // A trail may start at a blocked corner: `walk` stops on arriving at
+        // one, so a blocked corner can only ever be an end of the trail,
+        // never a corner it passes through.
+        .map(|start| walk(start, edges, &mut used, blocked))
         .max()
         .unwrap_or(0)
 }
@@ -631,6 +629,22 @@ mod tests {
         // A hexagon of six edges is a closed trail of 6.
         let edges = [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 1)];
         assert_eq!(longest_trail(&edges, &|_| false), 6);
+    }
+
+    #[test]
+    fn trail_between_two_blocked_ends_counts_every_segment() {
+        // Opponents built at both ends (1 and 4), but nothing in the middle:
+        // the causeway is unbroken and 3 long.
+        let edges = [(1, 2), (2, 3), (3, 4)];
+        assert_eq!(longest_trail(&edges, &|v| v == 1 || v == 4), 3);
+    }
+
+    #[test]
+    fn trail_round_a_loop_through_a_blocked_corner() {
+        // A hexagon with an opponent on corner 1: the trail may start and end
+        // there, so all six segments still count.
+        let edges = [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 1)];
+        assert_eq!(longest_trail(&edges, &|v| v == 1), 6);
     }
 
     #[test]

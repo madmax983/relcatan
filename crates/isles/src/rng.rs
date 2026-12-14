@@ -1,4 +1,4 @@
-//! A seeded generator over [`kernel::splitmix64`](crate::kernel::splitmix64).
+//! A seeded generator over [`kernel::splitmix64`].
 //!
 //! The game keeps the generator's state in the `GAME` relvar and threads it
 //! through every random choice, so the same seed and the same moves always
