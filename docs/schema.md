@@ -1,0 +1,173 @@
+# The Tuple Isles schema
+
+Every fact about a game is a tuple in a Relvar relvar. There is no other game
+state: the `Game` struct holds nothing but the database. The schema is
+declared in [`crates/isles/src/schema.rs`](../crates/isles/src/schema.rs).
+
+The design follows *The Third Manifesto*:
+
+- **No NULLs.** The dunes have no number token, so `TILE_TOKEN` simply has no
+  tuple for them. A 3:1 harbor names no resource, so generic and specific
+  harbors are two relvars. Until the dice are rolled `DICE` is empty; until
+  someone wins `WINNER` is empty.
+- **No duplicates, no order.** Relations are sets. The charter deck's order is
+  data (`DECK.position`), not storage order, and every list shown to a player
+  is sorted explicitly.
+- **No hidden ids.** Every identifier is a value with meaning: corner ids are
+  positions on the island, card ids are cards.
+
+## Relvars
+
+```mermaid
+erDiagram
+    RESOURCE ||--o{ TERRAIN_YIELD : "yielded by"
+    TILE ||--o| TILE_TOKEN : "numbered"
+    TILE ||--o{ TILE_VERTEX : "has corner"
+    VERTEX ||--o{ TILE_VERTEX : "on hex"
+    VERTEX ||--o{ EDGE : "end a / b"
+    EDGE ||--|{ EDGE_END : "ends"
+    VERTEX ||--o{ NEIGHBOR : "next to"
+    VERTEX ||--o| HARBOR_ANY : "3:1"
+    VERTEX ||--o| HARBOR_SPECIAL : "2:1"
+    RESOURCE ||--o{ HARBOR_SPECIAL : "trades"
+    PLAYER ||--|{ HAND : "holds"
+    RESOURCE ||--|{ HAND : "of"
+    RESOURCE ||--|| BANK : "in bank"
+    PLAYER ||--o{ BUILDING : "owns"
+    VERTEX ||--o| BUILDING : "stands on"
+    PLAYER ||--o{ CAUSEWAY : "owns"
+    EDGE ||--o| CAUSEWAY : "runs along"
+    TILE ||--|| STORM : "under"
+    CHARTER ||--o| DECK : "undrawn"
+    CHARTER ||--o| HELD : "held"
+    CHARTER ||--o| PLAYED : "played"
+    PLAYER ||--o{ HELD : "holds"
+    PLAYER ||--o{ PLAYED : "played"
+    PLAYER ||--o{ AWARD : "holds"
+    PLAYER ||--o| DISCARD_DUE : "owes"
+    PLAYER ||--o| WINNER : "won"
+    PLAYER ||--|| GAME : "current"
+    GAME ||--o| DICE : "rolled"
+```
+
+| Relvar | Heading | Key(s) | Holds |
+|--------|---------|--------|-------|
+| `RESOURCE` | resource | {resource} | the five resources |
+| `TERRAIN_YIELD` | terrain, resource | {terrain}, {resource} | what each producing terrain yields |
+| `TILE` | tile_id, q, r, terrain | {tile_id}, {q, r} | the hexes (axial coordinates) |
+| `TILE_TOKEN` | tile_id, token | {tile_id} | number tokens |
+| `VERTEX` | vertex_id, x, y | {vertex_id}, {x, y} | corners on the lattice |
+| `TILE_VERTEX` | tile_id, vertex_id | {tile_id, vertex_id} | which corners each hex has |
+| `EDGE` | edge_id, a, b | {edge_id}, {a, b} | sides |
+| `EDGE_END` | edge_id, vertex_id | {edge_id, vertex_id} | each side's two ends |
+| `NEIGHBOR` | vertex_id, neighbor_id | {vertex_id, neighbor_id} | corners one side apart |
+| `HARBOR_ANY` | vertex_id | {vertex_id} | corners with a 3:1 harbor |
+| `HARBOR_SPECIAL` | vertex_id, resource | {vertex_id} | corners with a 2:1 harbor |
+| `PLAYER` | player_id, name, kind | {player_id} | seats |
+| `HAND` | player_id, resource, amount | {player_id, resource} | cards in hand |
+| `BANK` | resource, amount | {resource} | cards in the bank |
+| `BUILDING` | vertex_id, player_id, kind | {vertex_id} | outposts and citadels |
+| `CAUSEWAY` | edge_id, player_id | {edge_id} | causeways |
+| `STORM` | tile_id | {tile_id} | where the storm is |
+| `CHARTER` | card_id, kind | {card_id} | every charter card |
+| `DECK` | card_id, position | {card_id}, {position} | undrawn charters |
+| `HELD` | card_id, player_id, bought_turn | {card_id} | charters in hand |
+| `PLAYED` | card_id, player_id, played_turn | {card_id} | charters played |
+| `AWARD` | award, player_id | {award} | award holders |
+| `GAME` | game_id, phase, turn, current, setup_step, rolled, charter_played, free_causeways, rng, seed, next_log | {game_id} | the turn state, including the random generator |
+| `DICE` | game_id, d1, d2 | {game_id} | this turn's roll |
+| `DISCARD_DUE` | player_id, amount | {player_id} | discards still owed after a 7 |
+| `WINNER` | player_id | {player_id} | the winner |
+| `LOG` | seq, turn, text | {seq} | the game log |
+
+Every reference in the diagram is a foreign key, checked by Relvar.
+
+## Constraints
+
+**CHECK constraints** (per tuple): hand, bank and discard amounts are never
+negative; dice are 1 to 6; tokens are 2 to 12 and never 7; building, seat and
+charter kinds are known names.
+
+**Database assertions** (the Golden Rule, RM Prescription 23) are checked
+after every statement, on the state the statement would produce. A violated
+assertion rolls the statement back.
+
+| Assertion | Kind | Rule |
+|-----------|------|------|
+| `distance_rule` | declarative | `IS_EMPTY(BUILDING{vertex_id} JOIN NEIGHBOR JOIN BUILDING{vertex_id AS neighbor_id})` |
+| `one_storm` | declarative | `COUNT(STORM) = 1` |
+| `one_game` | declarative | `COUNT(GAME) = 1` |
+| `one_winner` | declarative | `COUNT(WINNER) <= 1` |
+| `outpost_limit` | declarative | `IS_EMPTY((BUILDING WHERE kind = outpost) SUMMARIZE BY {player_id} ADD COUNT AS pieces WHERE pieces > 5)` |
+| `citadel_limit` | declarative | likewise, 4 |
+| `causeway_limit` | declarative | likewise on `CAUSEWAY`, 15 |
+| `every_charter_somewhere` | declarative | `DECK{card_id} UNION HELD{card_id} UNION PLAYED{card_id} = CHARTER{card_id}` |
+| `deck_and_hands_disjoint`, `deck_and_played_disjoint`, `held_and_played_disjoint` | declarative | pairwise `IS_EMPTY(A{card_id} INTERSECT B{card_id})` |
+| `hands_name_seated_players` | declarative | `HAND{player_id, resource} = PLAYER{player_id} JOIN RESOURCE` |
+| `resources_conserved` | closure | bank plus all hands hold 19 of each resource |
+| `causeways_connected` | closure | every causeway reaches one of its owner's buildings along its owner's causeways |
+
+Declarative assertions are stored in Relvar's catalog and come back with a
+saved game. Closure assertions are Rust predicates; Relvar stores only their
+names and refuses every change to a reopened game until they are registered
+again, which `Game::resume` does.
+
+## Questions as queries
+
+The rules ask questions of the state; each is a relational expression
+([`queries.rs`](../crates/isles/src/queries.rs)).
+
+**Where may an outpost go?**
+
+```text
+occupied := BUILDING{vertex_id}
+near     := (occupied JOIN NEIGHBOR){neighbor_id} RENAME (neighbor_id AS vertex_id)
+free     := VERTEX{vertex_id} MINUS occupied MINUS near
+spots(p) := free INTERSECT ((CAUSEWAY WHERE player_id = p) JOIN EDGE_END){vertex_id}
+```
+
+**Who collects what when `n` is rolled?**
+
+```text
+(TILE_TOKEN WHERE token = n)
+  NOT MATCHING STORM
+  JOIN TILE{tile_id, terrain} JOIN TERRAIN_YIELD
+  JOIN TILE_VERTEX JOIN BUILDING
+  EXTEND amount := IF kind = 'citadel' THEN 2 ELSE 1
+  {tile_id, vertex_id, player_id, resource, amount}
+  SUMMARIZE BY {player_id, resource} ADD SUM(amount) AS total
+```
+
+The projection keeps `tile_id` and `vertex_id` on purpose: an outpost on two
+forests is owed two timber, and without them the two claims would be equal
+tuples and collapse into one.
+
+**Who has played the most wardens?**
+
+```text
+PLAYED JOIN (CHARTER WHERE kind = 'warden')
+  SUMMARIZE BY {player_id} ADD COUNT AS wardens
+```
+
+## A move is a transaction
+
+```mermaid
+sequenceDiagram
+    participant UI as CLI / bot
+    participant G as Game::apply
+    participant DB as Relvar
+    UI->>G: apply(player, action)
+    G->>DB: begin
+    G->>DB: read relvars, evaluate queries
+    G->>G: check the rule, build the changes
+    G->>DB: multiple_assign(HAND, BANK, BUILDING, GAME, LOG, ...)
+    DB->>DB: keys, foreign keys, CHECKs, assertions on the final state
+    G->>DB: follow-ups (awards, victory) as further statements
+    alt every statement accepted
+        G->>DB: commit
+        G-->>UI: events
+    else any rule or constraint fails
+        G->>DB: rollback
+        G-->>UI: error (state unchanged)
+    end
+```

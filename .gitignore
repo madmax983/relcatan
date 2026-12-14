@@ -3,3 +3,4 @@
 /saves
 *.profraw
 lcov.info
+/.claude/
