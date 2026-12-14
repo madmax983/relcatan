@@ -49,7 +49,10 @@ fn piped_output_is_plain_and_echoes_commands() {
     let (ok, out, err) = run(&["--seed", "3"], "board\nquit\n", &[]);
     assert!(ok, "{err}");
     assert!(!out.contains('\x1b'), "not a terminal: no colours");
-    assert!(out.contains("seed 3"));
+    assert!(
+        !out.contains("seed"),
+        "a human plays: the seed stays hidden"
+    );
     assert!(out.contains("]> board\n"), "the command is echoed");
     for id in 0..19 {
         assert!(out.contains(&format!("#{id} ")), "hex {id}");

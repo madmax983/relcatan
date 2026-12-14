@@ -18,7 +18,7 @@ use isles::{
 };
 use relvar::{Relation, StorageEngine};
 
-use crate::command::{self, BoardMode, Command};
+use crate::command::{self, BoardMode, Command, MOVES_SHOWN};
 use crate::render::{self, BoardIds, BoardView, Cast, HandView, Standing, Style, sgr};
 
 /// How a session is run.
@@ -65,9 +65,6 @@ pub enum Outcome {
 /// A bot that keeps acting within one turn this long is made to end it
 /// (a guard against a policy that never ends its turn).
 pub const BOT_ACTIONS_PER_TURN: usize = 120;
-
-/// How many moves `moves` lists before summarising the rest.
-const MOVES_SHOWN: usize = 40;
 
 /// A game being played at a terminal.
 pub struct Session<E: StorageEngine, R: BufRead, W: Write> {
@@ -140,13 +137,29 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
         self.say(&line)
     }
 
+    /// Reads one line of input, or `None` at the end of the input. Bytes
+    /// that are not UTF-8 are replaced (U+FFFD), never fatal.
+    fn read_line(&mut self) -> Result<Option<String>> {
+        let mut bytes = Vec::new();
+        if self.input.read_until(b'\n', &mut bytes)? == 0 {
+            return Ok(None);
+        }
+        let line = String::from_utf8_lossy(&bytes).into_owned();
+        if self.opts.echo {
+            self.say(line.trim_end())?;
+        }
+        Ok(Some(line))
+    }
+
     fn is_bot(&self, p: PlayerId) -> bool {
         self.cast
             .players()
             .any(|i| i.id == p && i.kind == SeatKind::Bot)
     }
 
-    /// Prints the players, the seed and the island.
+    /// Prints the players and how to play. The seed is printed only when
+    /// bots play every seat: it reproduces the charter deck and every roll,
+    /// so a human player sees it when the game ends.
     ///
     /// # Errors
     ///
@@ -160,11 +173,12 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             .players()
             .map(|p| format!("{} ({})", self.cast.painted(p.id, style), p.kind.name()))
             .collect();
-        self.say(&format!(
-            "{title}  ·  seed {}  ·  {}",
-            state.seed,
-            seats.join(", ")
-        ))?;
+        let seed = if self.cast.humans() == 0 {
+            format!("  ·  seed {}", state.seed)
+        } else {
+            String::new()
+        };
+        self.say(&format!("{title}{seed}  ·  {}", seats.join(", ")))?;
         self.say(
             "Build outposts and causeways, collect resources when your hexes' numbers \
              are rolled, and be first to 10 victory points.",
@@ -309,24 +323,35 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
         self.say(&board)?;
         self.say("Final scores (monuments revealed):")?;
         let table = self.scores_text(None, true)?;
-        self.say(&table)
+        self.say(&table)?;
+        let seed = self.game.turn_state()?.seed;
+        self.say(&format!(
+            "This game's seed was {seed} (it chose the island, the charter deck and every roll)."
+        ))
     }
 
-    fn announce(&mut self, p: PlayerId) -> Result<()> {
+    /// Introduces `p`'s decision: on a hotseat hand-over, a banner and a
+    /// wait for Enter before anything private is printed; then the board,
+    /// the hand and a hint as needed. Returns `false` if the input ended
+    /// while waiting.
+    fn announce(&mut self, p: PlayerId) -> Result<bool> {
         let state = self.game.turn_state()?;
         let key = (p, state.turn, state.phase);
         if self.announced == Some(key) {
-            return Ok(());
+            return Ok(true);
         }
         let style = self.style();
         let handover = self.cast.humans() > 1 && self.last_human != Some(p);
         if handover {
-            let banner = format!(
-                "════ {}'s move — pass the keyboard; others look away ════",
-                self.cast.name(p)
-            );
+            let name = self.cast.name(p);
+            let banner = format!("════ {name}'s move — pass the keyboard; others look away ════");
             let line = style.paint(&banner, self.cast.color(p));
             self.say(&line)?;
+            write!(self.out, "(press Enter when {name} is at the keyboard) ")?;
+            self.out.flush()?;
+            if self.read_line()?.is_none() {
+                return Ok(false);
+            }
         }
         self.last_human = Some(p);
         let fresh_turn = self
@@ -345,19 +370,21 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             let hand = self.hand_text(p)?;
             self.say(&hand)?;
         }
-        let hint = self.hint(p, state.phase)?;
+        let hint = self.hint(p, &state)?;
         let line = format!("{}: {hint}", self.cast.painted(p, style));
-        self.say(&line)
+        self.say(&line)?;
+        Ok(true)
     }
 
-    fn hint(&self, p: PlayerId, phase: Phase) -> Result<String> {
-        Ok(match phase {
+    fn hint(&self, p: PlayerId, state: &isles::TurnState) -> Result<String> {
+        Ok(match state.phase {
             Phase::SetupOutpost => "place a free outpost: build outpost <corner> \
                  (highlighted ids are free corners; 'moves' lists them)"
                 .to_string(),
             Phase::SetupCauseway => {
                 "place a free causeway touching it: build causeway <side>".to_string()
             }
+            Phase::Roll if state.charter_played => "roll (r)".to_string(),
             Phase::Roll => "roll (r), or play a charter first".to_string(),
             Phase::Discard => {
                 let owed = self.game.discards_due()?.get(&p).copied().unwrap_or(0);
@@ -372,7 +399,7 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             }
             Phase::FreeCauseways => format!(
                 "place {} free causeway(s): build causeway <side>",
-                self.game.turn_state()?.free_causeways
+                state.free_causeways
             ),
             Phase::Over => "the game is over".to_string(),
         })
@@ -380,21 +407,17 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
 
     /// One prompt for human `p`. Returns an outcome when the session ends.
     fn human_step(&mut self, p: PlayerId) -> Result<Option<Outcome>> {
-        self.announce(p)?;
+        if !self.announce(p)? {
+            return self.input_closed().map(Some);
+        }
         let state = self.game.turn_state()?;
         let style = self.style();
         let prompt = format!("[{} · {}]> ", self.cast.painted(p, style), state.phase);
         write!(self.out, "{prompt}")?;
         self.out.flush()?;
-        let mut line = String::new();
-        if self.input.read_line(&mut line)? == 0 {
-            self.say("")?;
-            self.goodbye()?;
-            return Ok(Some(Outcome::InputClosed));
-        }
-        if self.opts.echo {
-            self.say(line.trim_end())?;
-        }
+        let Some(line) = self.read_line()? else {
+            return self.input_closed().map(Some);
+        };
         match command::parse(&line) {
             Ok(Command::Quit) => {
                 self.goodbye()?;
@@ -409,6 +432,12 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
                 Ok(None)
             }
         }
+    }
+
+    fn input_closed(&mut self) -> Result<Outcome> {
+        self.say("")?;
+        self.goodbye()?;
+        Ok(Outcome::InputClosed)
     }
 
     fn goodbye(&mut self) -> Result<()> {
@@ -464,7 +493,7 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
                 let text = self.scores_text(Some(p), reveal)?;
                 self.say(&text)
             }
-            Command::Moves => self.list_moves(p),
+            Command::Moves { all } => self.list_moves(p, all),
             Command::Pick(k) => {
                 let actions = self.game.legal_actions(p)?;
                 match actions.get(k - 1) {
@@ -491,13 +520,13 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             Command::PlaySurveyor => self.act(p, &Action::PlaySurveyor).map(drop),
             Command::PlayBounty(a, b) => self.act(p, &Action::PlayBounty(a, b)).map(drop),
             Command::PlayDecree(r) => self.act(p, &Action::PlayDecree(r)).map(drop),
-            Command::Trade { give, get } => {
-                if give == get {
-                    return self.warn("trade one resource for a different one");
-                }
-                self.act(p, &Action::BankTrade { give, get }).map(drop)
-            }
-            Command::Offer { to, give, get } => self.offer(p, &to, give, get),
+            Command::Trade {
+                give,
+                get,
+                give_count,
+                get_count,
+            } => self.bank_trade(p, give, get, give_count, get_count),
+            Command::Offer { to, give, get } => self.offer(p, to.as_deref(), give, get),
             Command::Discard(b) => self.act(p, &Action::Discard(b)).map(drop),
             Command::Storm { tile, victim } => self.storm(p, tile, victim.as_deref()),
             Command::End => self.act(p, &Action::EndTurn).map(drop),
@@ -551,19 +580,20 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
         Ok(self.cast.name_players(&text, style))
     }
 
-    fn list_moves(&mut self, p: PlayerId) -> Result<()> {
+    fn list_moves(&mut self, p: PlayerId, all: bool) -> Result<()> {
         let actions = self.game.legal_actions(p)?;
         if actions.is_empty() {
             return self.say("You have no moves right now.");
         }
+        let shown = if all { actions.len() } else { MOVES_SHOWN };
         let mut lines = Vec::new();
-        for (i, a) in actions.iter().enumerate().take(MOVES_SHOWN) {
+        for (i, a) in actions.iter().enumerate().take(shown) {
             lines.push(format!("{:>4}. {}", i + 1, self.describe(p, a)?));
         }
-        if actions.len() > MOVES_SHOWN {
+        if actions.len() > shown {
             lines.push(format!(
-                "      … and {} more (type the number, or the command itself)",
-                actions.len() - MOVES_SHOWN
+                "      … and {} more: type 'moves all' to list every one",
+                actions.len() - shown
             ));
         }
         if self.game.turn_state()?.phase == Phase::Main && self.cast.players().count() > 1 {
@@ -575,16 +605,107 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
         self.say(&lines.join("\n"))
     }
 
+    /// Trades with the bank `give` for `get`, as many times as the counts
+    /// say (each count may be left out; the counts must match the
+    /// player's rate).
+    fn bank_trade(
+        &mut self,
+        p: PlayerId,
+        give: Resource,
+        get: Resource,
+        give_count: Option<u32>,
+        get_count: Option<u32>,
+    ) -> Result<()> {
+        if give == get {
+            return self.warn("trade one resource for a different one");
+        }
+        let rate = self.game.trade_rate(p, give)?;
+        let times = match (give_count, get_count) {
+            (None, None) => Some(1),
+            (None, Some(m)) => Some(m),
+            (Some(n), None) => (n % rate == 0).then_some(n / rate),
+            (Some(n), Some(m)) => (n == rate * m).then_some(m),
+        };
+        let Some(times) = times.filter(|t| *t > 0) else {
+            return self.warn(&format!(
+                "your bank rate for {give} is {rate}:1: trade {rate} {give} for 1 {get}, \
+                 or {} {give} for 2 {get}",
+                2 * rate
+            ));
+        };
+        let action = Action::BankTrade { give, get };
+        let state = self.game.turn_state()?;
+        if times > 1 && state.phase == Phase::Main && state.current == p {
+            let held = self.game.hand(p)?[give];
+            if held < rate * times {
+                return self.warn(&format!(
+                    "{times} trades at {rate}:1 need {} {give}; you hold {held}",
+                    rate * times
+                ));
+            }
+            let banked = self.game.bank()?[get];
+            if banked < times {
+                return self.warn(&format!("the bank has only {banked} {get}"));
+            }
+        }
+        for _ in 0..times {
+            if !self.act(p, &action)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whom an offer goes to: the named player, or the only other player
+    /// when no name was given.
+    fn recipient(&mut self, p: PlayerId, to: Option<&str>) -> Result<Option<PlayerId>> {
+        if let Some(name) = to {
+            let found = self.cast.find(name);
+            if found.is_none() {
+                self.warn(&format!(
+                    "there is no player {name:?}; name one of: {}",
+                    self.other_names(p)
+                ))?;
+            }
+            return Ok(found);
+        }
+        let others: Vec<PlayerId> = self
+            .cast
+            .players()
+            .map(|i| i.id)
+            .filter(|q| *q != p)
+            .collect();
+        if let [only] = others.as_slice() {
+            return Ok(Some(*only));
+        }
+        self.warn(&format!(
+            "offer to whom? name the player first, e.g. offer {} 3 clay for 1 grain \
+             (players: {})",
+            self.cast.name(others.first().copied().unwrap_or(p)),
+            self.other_names(p)
+        ))?;
+        Ok(None)
+    }
+
+    fn other_names(&self, p: PlayerId) -> String {
+        self.cast
+            .players()
+            .filter(|i| i.id != p)
+            .map(|i| i.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn offer(
         &mut self,
         p: PlayerId,
-        to: &str,
+        to: Option<&str>,
         give: isles::Bundle,
         get: isles::Bundle,
     ) -> Result<()> {
         let style = self.style();
-        let Some(with) = self.cast.find(to) else {
-            return self.warn(&format!("there is no player {to:?}"));
+        let Some(with) = self.recipient(p, to)? else {
+            return Ok(());
         };
         if with == p {
             return self.warn("you cannot trade with yourself");
@@ -592,6 +713,9 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
         let state = self.game.turn_state()?;
         if state.phase != Phase::Main || state.current != p {
             return self.warn("you can offer trades on your own turn, after rolling");
+        }
+        if Resource::ALL.iter().any(|&r| give[r] > 0 && get[r] > 0) {
+            return self.warn("a resource cannot be on both sides of a trade");
         }
         let hand = self.game.hand(p)?;
         if !hand.covers(&give) {
@@ -601,33 +725,39 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
                 render::bundle(&hand, style)
             ));
         }
+        let name = self.cast.painted(with, style);
         let accepted = if self.is_bot(with) {
             bot::accepts_trade(&self.game, with, p, &give, &get)?
         } else {
+            // Ask only if they can pay, and never show their hand.
+            if !self.game.hand(with)?.covers(&get) {
+                return self.say(&format!("{name} cannot pay that."));
+            }
             let question = format!(
-                "{}: {} offers you {} for your {}. Accept? (y/n) ",
-                self.cast.painted(with, style),
+                "{name}: {} offers you {} for your {}. Accept? (y/n) ",
                 self.cast.painted(p, style),
                 render::bundle(&give, style),
                 render::bundle(&get, style)
             );
             write!(self.out, "{question}")?;
             self.out.flush()?;
-            let mut answer = String::new();
-            self.input.read_line(&mut answer)?;
-            if self.opts.echo {
-                self.say(answer.trim_end())?;
-            }
+            let answer = self.read_line()?.unwrap_or_default();
             matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
         };
         if !accepted {
-            let line = format!("{} declines.", self.cast.painted(with, style));
-            return self.say(&line);
+            return self.say(&format!("{name} declines."));
         }
-        let line = format!("{} accepts.", self.cast.painted(with, style));
-        self.say(&line)?;
-        self.act(p, &Action::PlayerTrade { with, give, get })
-            .map(drop)
+        match self.game.apply(p, &Action::PlayerTrade { with, give, get }) {
+            Ok(events) => {
+                self.say(&format!("{name} accepts."))?;
+                self.show_events(&events, p)
+            }
+            // The responder's side: say so without their holdings.
+            Err(GameError::CannotAfford { need, .. }) if need == get => {
+                self.warn(&format!("{} cannot pay that", self.cast.name(with)))
+            }
+            Err(e) => self.refuse(&e),
+        }
     }
 
     fn storm(&mut self, p: PlayerId, tile: TileId, victim: Option<&str>) -> Result<()> {
@@ -710,43 +840,65 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
         self.say(&lines.join("\n"))
     }
 
-    /// The relvar as `viewer` may see it: other players' hands and charters,
-    /// and the random generator's state, are hidden — with relational
-    /// algebra, of course.
-    fn visible(&self, name: &str, rel: Relation, viewer: PlayerId) -> Result<(Relation, bool)> {
+    /// The relvar as `viewer` may see it, with a note on what was hidden —
+    /// by relational algebra, of course. Hidden: other players' hands and
+    /// charters, the kinds of charters nobody has shown, the deck (card ids
+    /// and positions would give away its order and, with ids assigned by
+    /// kind, what is in it), and the random generator and the seed (which
+    /// reproduce the deck's shuffle and every roll).
+    fn visible(
+        &self,
+        name: &str,
+        rel: Relation,
+        viewer: PlayerId,
+    ) -> Result<(Relation, Option<String>)> {
+        const FILTERED: &str = "(tuples and attributes hidden from you are filtered out)";
+        fn algebra(e: impl std::fmt::Display) -> anyhow::Error {
+            anyhow::anyhow!("{e}")
+        }
         let mine = move |t: &relvar::Tuple| t.get_typed::<i64>("player_id") == Some(viewer.0);
         Ok(match name {
-            n::HAND | n::HELD => (rel.restrict(mine), true),
+            n::HAND | n::HELD => (rel.restrict(mine), Some(FILTERED.to_string())),
             n::CHARTER => {
                 let db = self.game.database();
                 let known = db
                     .query(n::HELD)?
                     .restrict(mine)
                     .project(&["card_id"])
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .map_err(algebra)?
                     .union(
                         &db.query(n::PLAYED)?
                             .project(&["card_id"])
-                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                            .map_err(algebra)?,
                     )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                (rel.semijoin(&known), true)
+                    .map_err(algebra)?;
+                (rel.semijoin(&known), Some(FILTERED.to_string()))
+            }
+            n::DECK => {
+                let left = rel.cardinality();
+                (
+                    rel.restrict(|_| false),
+                    Some(format!(
+                        "({left} charter{} left in the deck; which ones, and their order, are hidden)",
+                        if left == 1 { " is" } else { "s are" }
+                    )),
+                )
             }
             n::GAME => {
                 let attrs: Vec<String> = rel
                     .relation_type()
                     .heading()
                     .attribute_names()
-                    .filter(|a| a.as_str() != "rng")
+                    .filter(|a| !matches!(a.as_str(), "rng" | "seed"))
                     .cloned()
                     .collect();
                 let attrs: Vec<&str> = attrs.iter().map(String::as_str).collect();
                 (
-                    rel.project(&attrs).map_err(|e| anyhow::anyhow!("{e}"))?,
-                    true,
+                    rel.project(&attrs).map_err(algebra)?,
+                    Some("(the random generator and the seed are hidden)".to_string()),
                 )
             }
-            _ => (rel, false),
+            _ => (rel, None),
         })
     }
 
@@ -762,10 +914,11 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             ));
         };
         let rel = db.query(&actual)?;
-        let (rel, filtered) = self.visible(&actual, rel, p)?;
+        let (rel, note) = self.visible(&actual, rel, p)?;
         let mut text = render::relation_table(&actual, &rel, 500, self.style());
-        if filtered {
-            text.push_str("(tuples and attributes hidden from you are filtered out)\n");
+        if let Some(note) = note {
+            text.push_str(&note);
+            text.push('\n');
         }
         self.say(&text)
     }

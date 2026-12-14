@@ -108,32 +108,55 @@ pub struct Cast {
 }
 
 impl Cast {
-    /// Assigns colours by seat and markers by initial (the seat number
-    /// when two names share an initial).
+    /// Assigns colours by seat and one-letter markers: a player's initial
+    /// when no one else shares it; otherwise, in seat order, the first
+    /// letter of their name not yet taken, or failing that the first free
+    /// letter of the alphabet. Markers are always letters, never digits,
+    /// so they cannot be mistaken for corner or side ids.
     #[must_use]
     pub fn new(players: &[PlayerInfo]) -> Self {
-        let initial = |p: &PlayerInfo| {
+        let letters = |p: &PlayerInfo| -> Vec<char> {
             p.name
                 .chars()
-                .next()
-                .map_or('?', |c| c.to_ascii_uppercase())
+                .filter(char::is_ascii_alphabetic)
+                .map(|c| c.to_ascii_uppercase())
+                .collect()
         };
+        let initial = |p: &PlayerInfo| p.name.chars().next().map(|c| c.to_ascii_uppercase());
+        let mut taken: BTreeSet<char> = BTreeSet::new();
+        let mut markers: Vec<Option<char>> = players
+            .iter()
+            .map(|p| {
+                let c = initial(p).filter(char::is_ascii_alphabetic)?;
+                let sharing = players.iter().filter(|q| initial(q) == Some(c)).count();
+                let shared = sharing > 1;
+                (!shared).then(|| {
+                    taken.insert(c);
+                    c
+                })
+            })
+            .collect();
+        for (p, marker) in players.iter().zip(&mut markers) {
+            if marker.is_none() {
+                let pick = letters(p)
+                    .into_iter()
+                    .chain('A'..='Z')
+                    .find(|c| !taken.contains(c))
+                    .unwrap_or('?');
+                taken.insert(pick);
+                *marker = Some(pick);
+            }
+        }
         let players = players
             .iter()
+            .zip(markers)
             .enumerate()
-            .map(|(i, p)| {
-                let c = initial(p);
-                let shared = players
-                    .iter()
-                    .filter(|q| q.id != p.id && initial(q) == c)
-                    .count()
-                    > 0;
-                let marker = if shared || !c.is_ascii_alphabetic() {
-                    char::from_digit(u32::try_from(p.id.0).unwrap_or(9) % 10, 10).unwrap_or('?')
-                } else {
-                    c
-                };
-                (p.clone(), marker, PLAYER_COLORS[i % PLAYER_COLORS.len()])
+            .map(|(i, (p, m))| {
+                (
+                    p.clone(),
+                    m.unwrap_or('?'),
+                    PLAYER_COLORS[i % PLAYER_COLORS.len()],
+                )
             })
             .collect();
         Self { players }
@@ -173,14 +196,12 @@ impl Cast {
         style.paint(&self.name(p), self.color(p))
     }
 
-    /// Finds a player by seat number or by name (case-insensitive; a unique
-    /// prefix is enough).
+    /// Finds a player by name (case-insensitive; a unique prefix is
+    /// enough). Players are never found by number: seat ids are internal,
+    /// and a number typed at the prompt is a count or a corner.
     #[must_use]
     pub fn find(&self, text: &str) -> Option<PlayerId> {
         let text = text.trim();
-        if let Ok(id) = text.parse::<i64>() {
-            return self.entry(PlayerId(id)).map(|(i, _, _)| i.id);
-        }
         if let Some((i, _, _)) = self
             .players
             .iter()
@@ -202,7 +223,10 @@ impl Cast {
         self.players().filter(|p| p.kind == SeatKind::Human).count()
     }
 
-    /// Replaces every "player N" in `text` with that player's (coloured) name.
+    /// Replaces every "player N" in `text` with that player's (coloured)
+    /// name. A player called "You" is put in the second person: "you"
+    /// inside a sentence, "your" for "'s", and the verb that follows agrees
+    /// ("You collect", "you now hold").
     #[must_use]
     pub fn name_players(&self, text: &str, style: Style) -> String {
         let mut out = String::with_capacity(text.len());
@@ -213,17 +237,15 @@ impl Cast {
             let digits = after.chars().take_while(char::is_ascii_digit).count();
             match after[..digits].parse::<i64>() {
                 Ok(id) if self.entry(PlayerId(id)).is_some() => {
-                    out.push_str(&self.painted(PlayerId(id), style));
+                    let p = PlayerId(id);
                     rest = &after[digits..];
-                    if self.name(PlayerId(id)) == "You" {
-                        // "You collects" reads badly: use the second person.
-                        for verb in [" starts", " collects", " discards", " wins", " holds"] {
-                            if let Some(stripped) = rest.strip_prefix(verb) {
-                                out.push_str(&verb[..verb.len() - 1]);
-                                rest = stripped;
-                                break;
-                            }
-                        }
+                    if self.name(p) == "You" {
+                        let (word, verb, tail) = second_person(rest, sentence_starts(&out));
+                        out.push_str(&style.paint(&word, self.color(p)));
+                        out.push_str(verb);
+                        rest = tail;
+                    } else {
+                        out.push_str(&self.painted(p, style));
                     }
                 }
                 _ => {
@@ -244,6 +266,50 @@ impl Cast {
         let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
         digits.parse().ok().map(PlayerId)
     }
+}
+
+/// Whether text appended to `before` starts a sentence.
+fn sentence_starts(before: &str) -> bool {
+    let before = before.trim_end();
+    before.is_empty() || before.ends_with(['.', '!', '?'])
+}
+
+/// "You"/"you" or "Your"/"your" for a player called "You", with the verb
+/// after it made to agree: returns the pronoun, the verb (or nothing) and
+/// the rest of `rest`.
+fn second_person(rest: &str, capital: bool) -> (String, &'static str, &str) {
+    const VERBS: [(&str, &str); 8] = [
+        (" starts", " start"),
+        (" collects", " collect"),
+        (" discards", " discard"),
+        (" wins", " win"),
+        (" now holds", " now hold"),
+        (" holds", " hold"),
+        (" has", " have"),
+        (" is", " are"),
+    ];
+    let pronoun = |lower: &str| {
+        if capital {
+            let mut c = lower.chars();
+            c.next().map_or_else(String::new, |f| {
+                f.to_ascii_uppercase().to_string() + c.as_str()
+            })
+        } else {
+            lower.to_string()
+        }
+    };
+    if let Some(tail) = rest.strip_prefix("'s") {
+        return (pronoun("your"), "", tail);
+    }
+
+    for (third, second) in VERBS {
+        if let Some(tail) = rest.strip_prefix(third)
+            && !tail.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            return (pronoun("you"), second, tail);
+        }
+    }
+    (pronoun("you"), "", rest)
 }
 
 /// A coloured bundle, e.g. "2 clay, 1 salt".
@@ -451,6 +517,23 @@ impl Canvas {
         }
     }
 
+    /// Whether the cell is on the canvas and empty.
+    fn is_blank(&self, row: i64, col: i64) -> bool {
+        let (Ok(r), Ok(c)) = (usize::try_from(row), usize::try_from(col)) else {
+            return false;
+        };
+        self.cells
+            .get(r)
+            .and_then(|line| line.get(c))
+            .is_some_and(|cell| cell.ch == ' ')
+    }
+
+    /// Whether columns `from..=to` of `row` are all on the canvas and empty,
+    /// except column `but`.
+    fn is_clear(&self, row: i64, from: i64, to: i64, but: Option<i64>) -> bool {
+        (from..=to).all(|c| Some(c) == but || self.is_blank(row, c))
+    }
+
     fn text(&mut self, row: i64, col: i64, text: &str, style: &'static str) {
         for (i, ch) in text.chars().enumerate() {
             self.put(row, col + i as i64, ch, style);
@@ -558,7 +641,7 @@ pub fn map(view: &BoardView, cast: &Cast, ids: &BoardIds, style: Style) -> Vec<S
     draw_sides(&mut canvas, &frame, cast, ids);
     draw_hexes(&mut canvas, &frame, ids);
     draw_corners(&mut canvas, &frame, cast, ids);
-    draw_harbors(&mut canvas, &frame);
+    draw_harbors(&mut canvas, &frame, ids);
     canvas.lines(style)
 }
 
@@ -618,8 +701,10 @@ fn draw_hexes(canvas: &mut Canvas, frame: &Frame<'_>, ids: &BoardIds) {
             let pips = "•".repeat(isles::board::pips(tok) as usize);
             canvas.centred(r + 1, c, &pips, if hot { sgr::HOT } else { "" });
         }
+        // The storm takes the pips' row, inside the hex, clear of the
+        // corner ids below.
         if frame.view.storm == Some(hex.id) {
-            canvas.centred(r + 2, c, "STORM", sgr::STORM);
+            canvas.centred(r + 1, c, "STORM", sgr::STORM);
         }
     }
 }
@@ -651,9 +736,16 @@ fn draw_corners(canvas: &mut Canvas, frame: &Frame<'_>, cast: &Cast, ids: &Board
     }
 }
 
-/// Harbor labels, just off the coast: beside a vertical side; above or
-/// below a slanted one, midway between the corners of that row.
-fn draw_harbors(canvas: &mut Canvas, frame: &Frame<'_>) {
+/// Harbor labels, on the coast beside their own side, always with a blank
+/// column on either hand so they never run into an id or a building.
+///
+/// Beside a vertical side the label goes out to sea on the side's middle
+/// row. A slanted side's label goes on the side's own row: out to sea next
+/// to its glyph when there is room, or else in place of the glyph (where two
+/// coastal sides meet, so the label still marks that side and no other). A
+/// side carrying a causeway or a shown id keeps it, and the label goes by
+/// the side's outer corner: beyond it, out to sea, if there is room.
+fn draw_harbors(canvas: &mut Canvas, frame: &Frame<'_>, ids: &BoardIds) {
     let view = frame.view;
     for harbor in &view.harbors {
         let Some(&(a, b)) = view.sides.get(&harbor.side) else {
@@ -671,18 +763,55 @@ fn draw_harbors(canvas: &mut Canvas, frame: &Frame<'_>) {
             continue;
         };
         let (mr, mc) = (i64::midpoint(ra, rb), i64::midpoint(ca, cb));
-        let (dr, dc) = (mr - hr, mc - hc);
+        let dc = (mc - hc).signum();
         let (label, s) = harbor.resource.map_or_else(
             || ("3:1".to_string(), sgr::HARBOR),
             |res| (format!("2:{}", &res.name()[..2]), resource_color(res)),
         );
         let len = label.chars().count() as i64;
-        let (lr, start) = if ca == cb {
-            (mr, if dc > 0 { mc + 3 } else { mc - 2 - len })
-        } else {
-            (mr + dr.signum(), mc + 2 * dc.signum() - len / 2)
+        // Where the label starts if it goes `gap` columns out to sea from
+        // column `from` (a side's glyph or a corner).
+        let beyond = |from: i64, gap: i64| {
+            if dc < 0 {
+                from - gap - len + 1
+            } else {
+                from + gap
+            }
         };
-        canvas.text(lr, start, &label, s);
+        let fits = |canvas: &Canvas, row: i64, start: i64, but: Option<i64>| {
+            canvas.is_clear(row, start - 1, start + len, but)
+        };
+        let marked = view.causeways.contains_key(&harbor.side)
+            || ids.sides.contains(&harbor.side)
+            || ids.all_sides;
+        let mut spots: Vec<(i64, i64)> = Vec::new();
+        if ca == cb {
+            spots.push((mr, beyond(mc, 3)));
+        } else {
+            // Beside the glyph (or beside the side's shown id).
+            spots.push((mr, beyond(mc, 2)));
+            spots.push((mr, beyond(mc, 3)));
+            if !marked {
+                spots.push((mr, mc - 1));
+            }
+            // Then by the outer corner: beyond it, out to sea, or beside it.
+            let (or, oc) = if (ra - hr).abs() > (rb - hr).abs() {
+                (ra, ca)
+            } else {
+                (rb, cb)
+            };
+            spots.push((or + (or - hr).signum(), oc - (len - 1) / 2));
+            for gap in 3..6 {
+                spots.push((or, beyond(oc, gap)));
+            }
+        }
+        let spot = spots.iter().copied().find(|&(row, start)| {
+            let but = (row == mr && !marked && ca != cb).then_some(mc);
+            fits(canvas, row, start, but)
+        });
+        if let Some((row, start)) = spot.or_else(|| spots.first().copied()) {
+            canvas.text(row, start, &label, s);
+        }
     }
 }
 
@@ -822,11 +951,12 @@ pub fn hand(view: &HandView, cast: &Cast, style: Style) -> String {
     } else {
         format!("{}'s", cast.painted(view.player, style))
     };
+    let total = view.cards.total();
     let _ = writeln!(
         out,
-        "{whose} hand: {} ({} cards)",
+        "{whose} hand: {} ({total} card{})",
         bundle(&view.cards, style),
-        view.cards.total()
+        if total == 1 { "" } else { "s" }
     );
     let cards: Vec<String> = Resource::ALL
         .iter()
@@ -1297,7 +1427,9 @@ mod tests {
         assert_eq!(c.name(PlayerId(1)), "Rook");
         assert_eq!(c.find("rook"), Some(PlayerId(1)));
         assert_eq!(c.find("WR"), Some(PlayerId(2)));
-        assert_eq!(c.find("2"), Some(PlayerId(2)));
+        // Seats are never found by number.
+        assert_eq!(c.find("2"), None);
+        assert_eq!(c.find("0"), None);
         assert_eq!(c.find("9"), None);
         assert_eq!(c.find("zed"), None);
         assert_eq!(c.find(""), None);
@@ -1321,7 +1453,31 @@ mod tests {
                 "player 0 starts with 1 clay; player 0 collects 2 salt",
                 Style::PLAIN
             ),
-            "You start with 1 clay; You collect 2 salt"
+            "You start with 1 clay; you collect 2 salt"
+        );
+        assert_eq!(
+            you.name_players("player 0 now holds the grand causeway", Style::PLAIN),
+            "You now hold the grand causeway"
+        );
+        assert_eq!(
+            you.name_players("the bank gave player 0 1 clay", Style::PLAIN),
+            "the bank gave you 1 clay"
+        );
+        assert_eq!(
+            you.name_players("it is not player 0's move", Style::PLAIN),
+            "it is not your move"
+        );
+        assert_eq!(
+            you.name_players("turn 3: player 0 to play", Style::PLAIN),
+            "turn 3: you to play"
+        );
+        assert_eq!(
+            you.name_players("a 7! player 0 discards 4", Style::PLAIN),
+            "a 7! You discard 4"
+        );
+        assert_eq!(
+            you.name_players("player 0 hasty player 0 holds", Style::PLAIN),
+            "You hasty you hold"
         );
         assert_eq!(you.name_players("player 0 wins!", Style::PLAIN), "You win!");
         assert_eq!(
@@ -1336,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_initials_fall_back_to_seat_numbers() {
+    fn shared_initials_fall_back_to_other_letters() {
         let players = vec![
             PlayerInfo {
                 id: PlayerId(0),
@@ -1355,10 +1511,21 @@ mod tests {
             },
         ];
         let c = Cast::new(&players);
-        assert_eq!(c.marker(PlayerId(0)), '0');
-        assert_eq!(c.marker(PlayerId(1)), '1');
+        // Rook keeps R; Raven's R and A are taken (A by Ada), so V.
+        assert_eq!(c.marker(PlayerId(0)), 'R');
+        assert_eq!(c.marker(PlayerId(1)), 'V');
         assert_eq!(c.marker(PlayerId(2)), 'A');
         assert_ne!(c.color(PlayerId(0)), c.color(PlayerId(1)));
+        // Names with no free letter of their own get the first free one.
+        let same = |name: &str, id| PlayerInfo {
+            id: PlayerId(id),
+            name: name.into(),
+            kind: SeatKind::Bot,
+        };
+        let c = Cast::new(&[same("Bo", 0), same("Ob", 1), same("Bob", 2), same("Oo", 3)]);
+        let markers: Vec<char> = (0..4).map(|i| c.marker(PlayerId(i))).collect();
+        assert_eq!(markers, vec!['B', 'O', 'A', 'C']);
+        assert!(markers.iter().all(char::is_ascii_uppercase));
     }
 
     #[test]
@@ -1400,6 +1567,11 @@ mod tests {
         };
         let text = hand(&empty, &cast(&g), Style::PLAIN);
         assert!(text.contains("nothing (0 cards)"));
+        let one = HandView {
+            cards: Bundle::of(Resource::Salt, 1),
+            ..empty
+        };
+        assert!(hand(&one, &cast(&g), Style::PLAIN).contains("1 salt (1 card)\n"));
         assert!(text.contains("charters: none"));
     }
 
@@ -1477,6 +1649,117 @@ mod tests {
         let text = relation_table(n::BUILDING, &rel, 10, Style::PLAIN);
         assert!(text.contains("(0 tuples, degree 3)"));
         assert!(text.contains("vertex_id"));
+    }
+
+    /// Where each harbor's label is drawn: its row and first column.
+    fn harbor_labels(lines: &[String], view: &BoardView) -> Vec<(HarborView, usize, usize)> {
+        let grid: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for h in &view.harbors {
+            let label = h
+                .resource
+                .map_or_else(|| "3:1".to_string(), |r| format!("2:{}", &r.name()[..2]));
+            let label: Vec<char> = label.chars().collect();
+            let frame = Frame {
+                view,
+                xmin: view.corners.values().map(|c| c.0).min().unwrap(),
+                ymin: view.corners.values().map(|c| c.1).min().unwrap(),
+            };
+            let ((ra, ca), (rb, cb)) = frame.ends(h.side).unwrap();
+            let (mr, mc) = (i64::midpoint(ra, rb), i64::midpoint(ca, cb));
+            // The nearest unclaimed occurrence of the label.
+            let best = grid
+                .iter()
+                .enumerate()
+                .flat_map(|(r, line)| {
+                    line.windows(label.len())
+                        .enumerate()
+                        .filter(|(_, w)| *w == label.as_slice())
+                        .map(move |(c, _)| (r, c))
+                })
+                .filter(|spot| !seen.contains(spot))
+                .min_by_key(|&(r, c)| (r as i64 - mr).abs() * 8 + (c as i64 - mc).abs())
+                .unwrap();
+            seen.insert(best);
+            out.push((h.clone(), best.0, best.1));
+        }
+        out
+    }
+
+    #[test]
+    fn harbor_labels_sit_by_their_own_side_with_room_around_them() {
+        for seed in [0, 4, 7, 42, 99] {
+            let g = Game::new_in_memory(&Config {
+                seed,
+                seats: vec![Seat::human("Ada"), Seat::bot("Rook")],
+            })
+            .unwrap();
+            let view = BoardView::read(&g).unwrap();
+            let lines = map(&view, &cast(&g), &BoardIds::default(), Style::PLAIN);
+            let grid: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
+            let frame = Frame {
+                view: &view,
+                xmin: view.corners.values().map(|c| c.0).min().unwrap(),
+                ymin: view.corners.values().map(|c| c.1).min().unwrap(),
+            };
+            for (h, row, col) in harbor_labels(&lines, &view) {
+                let ((ra, ca), (rb, cb)) = frame.ends(h.side).unwrap();
+                let mr = i64::midpoint(ra, rb);
+                // On the side's own middle row, not on a row of corners
+                // where it would sit between two unrelated corners.
+                assert_eq!(row as i64, mr, "seed {seed}, side {}", h.side);
+                let len = if h.resource.is_some() { 4 } else { 3 };
+                let before = grid[row].get(col.wrapping_sub(1)).copied();
+                let after = grid[row].get(col + len).copied();
+                assert_eq!(before, Some(' '), "seed {seed}: {}", lines[row]);
+                assert_eq!(after, Some(' '), "seed {seed}: {}", lines[row]);
+                // Within the side's own reach.
+                let mc = i64::midpoint(ca, cb);
+                assert!((col as i64 - mc).abs() <= 8, "seed {seed}: {}", lines[row]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_harbor_side_with_a_causeway_keeps_both() {
+        let g = game();
+        let mut view = BoardView::read(&g).unwrap();
+        let side = view.harbors[0].side;
+        view.causeways.insert(side, PlayerId(1));
+        let lines = map(&view, &cast(&g), &BoardIds::default(), Style::PLAIN);
+        let text = lines.join("\n");
+        let label = view.harbors[0]
+            .resource
+            .map_or_else(|| "3:1".to_string(), |r| format!("2:{}", &r.name()[..2]));
+        assert!(text.contains(&label), "{text}");
+        assert!(text.contains('r') || text.contains('║'), "{text}");
+        for (_, row, col) in harbor_labels(&lines, &view) {
+            let line: Vec<char> = lines[row].chars().collect();
+            assert_eq!(line.get(col.wrapping_sub(1)), Some(&' '), "{}", lines[row]);
+        }
+    }
+
+    #[test]
+    fn the_storm_label_has_room_inside_its_hex() {
+        for seed in 0..12 {
+            let g = Game::new_in_memory(&Config {
+                seed,
+                seats: vec![Seat::human("Ada"), Seat::bot("Rook")],
+            })
+            .unwrap();
+            let lines = map(
+                &BoardView::read(&g).unwrap(),
+                &cast(&g),
+                &BoardIds {
+                    all_corners: true,
+                    ..BoardIds::default()
+                },
+                Style::PLAIN,
+            );
+            let line = lines.iter().find(|l| l.contains("STORM")).unwrap();
+            assert!(line.contains("| STORM |"), "seed {seed}: {line}");
+        }
     }
 
     #[test]

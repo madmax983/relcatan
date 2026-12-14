@@ -1,12 +1,12 @@
 //! The three ways to run the program: a new game, a loaded game, or bots
 //! watched at play.
 
+use std::fs;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use isles::schema::names as n;
 use isles::{Config, Game};
 use relvar::{PersistentEngine, StorageEngine};
 
@@ -115,45 +115,85 @@ fn play<E: StorageEngine, R: BufRead, W: Write>(
     session.run()
 }
 
-/// Starts a new game saved in `dir`, refusing a directory that already
-/// holds a game (or any other Relvar database).
+/// The file every Relvar database directory holds (its catalog).
+const CATALOG: &str = "catalog.db";
+
+/// Starts a new game saved in `dir`, which must not exist yet.
+///
+/// The game is built in a fresh sibling directory and moved into place
+/// with one `rename` once it is complete and closed, so a failed or
+/// interrupted start never leaves a half-made game in `dir`.
 ///
 /// # Errors
 ///
-/// The directory holds a database, or Relvar cannot open or write it.
+/// `dir` already exists (with a game, another database or anything else),
+/// or Relvar cannot create or write the game.
 pub fn create_saved(dir: &Path, config: &Config) -> Result<Game<PersistentEngine>> {
-    {
-        let db = relvar::open(dir)
-            .with_context(|| format!("cannot open a Relvar database in {}", dir.display()))?;
-        if db.relvar_exists(n::GAME) {
+    if dir.exists() {
+        if load_saved(dir).is_ok() {
             bail!(
                 "{} already holds a game; resume it with: tuple-isles load {}",
                 dir.display(),
                 dir.display()
             );
         }
-        if !db.list_relvars().is_empty() {
-            bail!(
-                "{} holds a Relvar database that is not a Tuple Isles game",
-                dir.display()
-            );
-        }
+        bail!(
+            "{} already exists but is not a saved Tuple Isles game; delete it or choose another directory",
+            dir.display()
+        );
     }
-    let engine = PersistentEngine::open(dir)
-        .with_context(|| format!("cannot open a Relvar database in {}", dir.display()))?;
-    Ok(Game::create(engine, config)?)
+    let parent = match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = dir
+        .file_name()
+        .with_context(|| format!("{} is not a directory name", dir.display()))?;
+    fs::create_dir_all(&parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    let staging = parent.join(format!(
+        ".{}.new-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        clock_seed()
+    ));
+    let built = build_in(&staging, config).and_then(|()| {
+        fs::rename(&staging, dir).with_context(|| {
+            format!(
+                "cannot move the new game from {} to {}",
+                staging.display(),
+                dir.display()
+            )
+        })
+    });
+    if let Err(e) = built {
+        // Best effort: the staging directory holds nothing worth keeping.
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    load_saved(dir)
 }
 
-/// Reopens the game saved in `dir`.
+/// Creates the game in `staging` and closes it.
+fn build_in(staging: &Path, config: &Config) -> Result<()> {
+    let engine = PersistentEngine::open(staging)
+        .with_context(|| format!("cannot create a Relvar database in {}", staging.display()))?;
+    let game = Game::create(engine, config)?;
+    drop(game);
+    Ok(())
+}
+
+/// Reopens the game saved in `dir`, refusing a directory that holds no
+/// Relvar database (rather than creating one there).
 ///
 /// # Errors
 ///
-/// The directory does not exist or holds no game.
+/// The directory does not exist, holds no Relvar database, or holds one
+/// without a game.
 pub fn load_saved(dir: &Path) -> Result<Game<PersistentEngine>> {
-    if !dir.is_dir() {
-        bail!("there is no saved game at {}", dir.display());
+    if !dir.is_dir() || !dir.join(CATALOG).is_file() {
+        bail!("no saved game in {}", dir.display());
     }
     let engine = PersistentEngine::open(dir)
         .with_context(|| format!("cannot open the Relvar database in {}", dir.display()))?;
-    Game::resume(engine).with_context(|| format!("no game is saved in {}", dir.display()))
+    Game::resume(engine).with_context(|| format!("no saved game in {}", dir.display()))
 }
