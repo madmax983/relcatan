@@ -259,7 +259,14 @@ impl fmt::Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Built { player, kind } => match kind {
-                Piece::Building(k, v) => write!(f, "player {player} built a {k} at corner {v}"),
+                Piece::Building(k, v) => {
+                    let article = if *k == BuildingKind::Outpost {
+                        "an"
+                    } else {
+                        "a"
+                    };
+                    write!(f, "player {player} built {article} {k} at corner {v}")
+                }
                 Piece::Causeway(e) => write!(f, "player {player} built a causeway on side {e}"),
             },
             Self::StartingResources { player, bundle } => {
@@ -310,6 +317,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one line per variant
     fn actions_and_events_describe_themselves() {
         let actions = [
             Action::BuildOutpost(VertexId(3)),
@@ -404,6 +412,18 @@ mod tests {
             Event::Won(p),
         ];
         assert_eq!(events[3].to_string(), "player 0 rolled 3 + 4 = 7");
+        assert_eq!(
+            events[1].to_string(),
+            "player 0 built an outpost at corner 1"
+        );
+        assert_eq!(
+            Event::Built {
+                player: p,
+                kind: Piece::Building(BuildingKind::Citadel, VertexId(1))
+            }
+            .to_string(),
+            "player 0 built a citadel at corner 1"
+        );
         for e in events {
             assert!(!e.to_string().is_empty());
         }
