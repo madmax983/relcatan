@@ -11,7 +11,7 @@ use crate::error::{GameError, Result};
 use crate::game::Game;
 
 /// Chooses a move for `p`, who must be one of [`Game::awaiting`]. The move is
-/// always one of [`Game::legal_actions`]`(p)`, so applying it succeeds.
+/// always one of the moves [`Game::legal_actions`] lists, so applying it succeeds.
 ///
 /// # Errors
 ///
