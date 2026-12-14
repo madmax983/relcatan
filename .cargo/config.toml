@@ -1,0 +1,5 @@
+# `cargo xtask <task>` runs the repository's CI tasks (see xtask/src/main.rs).
+# The GitHub workflow calls the same tasks, so a green local run means the
+# same commands pass in CI.
+[alias]
+xtask = "run --package xtask --"
