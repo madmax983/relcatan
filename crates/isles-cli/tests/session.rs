@@ -26,16 +26,23 @@ fn ada_and_bots(seed: u64) -> Memory {
 /// Runs `script` against `game` (echoing input, plain text); returns the
 /// outcome, the game and the transcript.
 fn run(game: Memory, script: &str) -> (Outcome, Memory, String) {
-    let mut session = Session::new(
+    run_bytes(game, script.as_bytes())
+}
+
+/// [`run`] with raw input bytes (which need not be UTF-8).
+fn run_bytes(game: Memory, script: &[u8]) -> (Outcome, Memory, String) {
+    run_with(
         game,
-        Cursor::new(script.to_string()),
-        Vec::new(),
+        script,
         Options {
             echo: true,
             ..Options::default()
         },
     )
-    .unwrap();
+}
+
+fn run_with(game: Memory, script: &[u8], opts: Options) -> (Outcome, Memory, String) {
+    let mut session = Session::new(game, Cursor::new(script.to_vec()), Vec::new(), opts).unwrap();
     session.intro().unwrap();
     let outcome = session.run().unwrap();
     let (game, out) = session.into_parts();
@@ -91,7 +98,7 @@ fn setup_by_explicit_commands() {
     let Action::BuildCauseway(side) = probe.legal_actions(ADA).unwrap()[0] else {
         panic!("expected a causeway")
     };
-    let script = format!("build outpost 20\nroad {side}\nmoves\nboard\nq\n");
+    let script = format!("build outpost 20\nbuild causeway {side}\nmoves\nboard\nq\n");
     let (outcome, game, text) = run(ada_and_bots(8), &script);
     assert_eq!(outcome, Outcome::Quit);
     assert!(
@@ -160,6 +167,7 @@ fn looking_around_in_the_main_phase() {
         .next()
         .unwrap();
     assert!(!game_table.contains("rng"));
+    assert!(!game_table.contains("seed"));
     assert!(text.contains("end the turn"));
     let s = game.turn_state().unwrap();
     assert_ne!(s.phase, Phase::Roll, "Ada rolled");
@@ -272,11 +280,17 @@ fn offers_between_humans_ask_the_other_human() {
     let seats = || vec![Seat::human("Ada"), Seat::human("Bob")];
     let (game, give, get) = main_phase_with_cards(&seats, PlayerId(1));
     let (ada0, bob0) = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
-    // Bob first refuses, then accepts.
+    // Bob first refuses, then accepts an offer that names nobody: with one
+    // other player, it goes to him. (Enter first: the keyboard is handed
+    // to Ada.)
     let script =
-        format!("offer bob 1 {give} for 1 {get}\nn\noffer 1 1 {give} for 1 {get}\nyes\nq\n");
+        format!("\noffer bob 1 {give} for 1 {get}\nn\noffer 1 {give} for 1 {get}\nyes\nq\n");
     let (_, game, text) = run(game, &script);
     assert!(text.contains("Bob: Ada offers you"), "{text}");
+    assert!(
+        text.find("Bob accepts.") > text.find("yes\n"),
+        "accepted only once the trade is made: {text}"
+    );
     assert!(text.contains("Bob declines."));
     assert!(text.contains("Bob accepts."));
     let (ada1, bob1) = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
@@ -293,7 +307,8 @@ fn offers_between_humans_ask_the_other_human() {
 #[test]
 fn hotseat_announces_each_hand_over_and_hides_the_other_hand() {
     let game = new_game(2, vec![Seat::human("Ada"), Seat::human("Bob")]);
-    let (outcome, game, text) = run(game, "1\n1\nhand\n1\n1\n1\n1\n1\n1\nhand\nq\n");
+    // Each hand-over waits for Enter (an empty line).
+    let (outcome, game, text) = run(game, "\n1\n1\n\nhand\n1\n1\n1\n1\n\n1\n1\nhand\nq\n");
     assert_eq!(outcome, Outcome::Quit);
     assert!(text.contains("Ada's move — pass the keyboard"), "{text}");
     assert!(text.contains("Bob's move — pass the keyboard"));
@@ -326,7 +341,8 @@ fn moving_the_storm_from_the_prompt() {
             .unwrap();
         let mut script = format!("storm {storm}\nstorm {}", target.0);
         if let Some(v) = target.1 {
-            script = format!("{script} {}", v.0);
+            let name = &game.players().unwrap()[usize::try_from(v.0).unwrap()].name;
+            script = format!("{script} {name}");
         }
         script.push_str("\nq\n");
         let (_, game, text) = run(game, &script);
@@ -390,4 +406,294 @@ fn a_human_playing_many_turns_by_move_numbers_never_crashes() {
     let (outcome, game, text) = run(ada_and_bots(9), &script);
     assert!(matches!(outcome, Outcome::Quit | Outcome::Won(_)), "{text}");
     assert!(game.turn_state().unwrap().turn > 3, "{text}");
+}
+
+// ---- hidden information ------------------------------------------------------
+
+#[test]
+fn query_cannot_reveal_the_deck_or_the_seed() {
+    const SEED: u64 = 987_654_321;
+    let mut game = ada_and_bots(SEED);
+    assert!(advance(&mut game, |g| {
+        let s = g.turn_state().unwrap();
+        s.phase == Phase::Roll && s.current == ADA
+    }));
+    let deck = game.deck_size().unwrap();
+    assert!(deck > 0);
+    let (_, _, text) = run(game, "query deck\nquery GAME\nquery charter\nlog 500\nq\n");
+    // The intro does not print the seed while a human plays.
+    assert!(!text.lines().next().unwrap().contains("seed"), "{text}");
+    assert!(!text.contains(&SEED.to_string()), "{text}");
+    // DECK shows no tuple at all: card ids and positions would give away
+    // what is in it and in which order.
+    let deck_table = text.split("DECK (").nth(1).unwrap();
+    assert!(deck_table.starts_with("0 tuples"), "{deck_table}");
+    let deck_rows = deck_table.split('└').next().unwrap();
+    assert_eq!(deck_rows.lines().filter(|l| l.starts_with('│')).count(), 1);
+    assert!(text.contains(&format!("{deck} charters are left in the deck")));
+    // GAME keeps the turn but neither the generator nor the seed.
+    let game_table = text.split("GAME (").nth(1).unwrap();
+    let game_table = game_table.split('└').next().unwrap();
+    assert!(game_table.contains("phase"));
+    assert!(!game_table.contains("seed") && !game_table.contains("rng"));
+    // No charter's kind is known yet.
+    assert!(text.contains("CHARTER (0 tuples"), "{text}");
+}
+
+#[test]
+fn the_seed_is_shown_when_the_game_ends() {
+    let mut game = ada_and_bots(31);
+    assert!(advance(&mut game, |g| g.turn_state().unwrap().turn >= 2));
+    let opts = Options {
+        echo: true,
+        max_turns: Some(1),
+        ..Options::default()
+    };
+    let (outcome, _, text) = run_with(game, b"", opts);
+    assert_eq!(outcome, Outcome::TurnLimit);
+    let (intro, end) = text.split_once("Final scores").unwrap();
+    assert!(!intro.contains("seed"), "{intro}");
+    assert!(end.contains("This game's seed was 31"), "{end}");
+}
+
+// ---- hotseat -------------------------------------------------------------------
+
+/// Ada and Bob (both human) with Bob about to roll.
+fn bob_to_roll() -> Memory {
+    let mut game = new_game(2, vec![Seat::human("Ada"), Seat::human("Bob")]);
+    assert!(advance(&mut game, |g| {
+        let s = g.turn_state().unwrap();
+        s.phase == Phase::Roll && s.current == PlayerId(1)
+    }));
+    game
+}
+
+#[test]
+fn a_hand_over_waits_for_enter_before_showing_anything_private() {
+    // The input ends while waiting: nothing of Bob's is shown, and the
+    // session ends as at any end of input.
+    let (outcome, _, text) = run(bob_to_roll(), "");
+    assert_eq!(outcome, Outcome::InputClosed);
+    let banner = text.find("Bob's move — pass the keyboard").unwrap();
+    let wait = text
+        .find("press Enter when Bob is at the keyboard")
+        .unwrap();
+    assert!(banner < wait);
+    assert!(!text.contains("Bob's hand"), "{text}");
+    assert!(!text.contains("[Bob ·"), "no prompt before Enter: {text}");
+    assert!(text.contains("not saved"));
+    // With Enter, Bob's hand follows the wait.
+    let (_, _, text) = run(bob_to_roll(), "\nq\n");
+    let wait = text.find("press Enter when Bob").unwrap();
+    let hand = text.find("Bob's hand").unwrap();
+    assert!(wait < hand, "{text}");
+}
+
+// ---- trades ----------------------------------------------------------------------
+
+/// Ada (human) in her main phase with a card, and Bob (human) lacking
+/// some resource Ada might ask for.
+fn ada_and_bob_trading() -> (Memory, Resource, Resource) {
+    let seats = || vec![Seat::human("Ada"), Seat::human("Bob")];
+    for seed in 0..80 {
+        let mut game = new_game(seed, seats());
+        let ok = advance(&mut game, |g| {
+            let s = g.turn_state().unwrap();
+            if s.phase != Phase::Main || s.current != ADA {
+                return false;
+            }
+            let (a, b) = (g.hand(ADA).unwrap(), g.hand(PlayerId(1)).unwrap());
+            Resource::ALL.iter().any(|&r| a[r] > 0) && Resource::ALL.iter().any(|&r| b[r] == 0)
+        });
+        if ok {
+            let (a, b) = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
+            let give = Resource::ALL.into_iter().find(|&r| a[r] > 0).unwrap();
+            let lacking = Resource::ALL
+                .into_iter()
+                .find(|&r| b[r] == 0 && r != give)
+                .unwrap();
+            return (game, give, lacking);
+        }
+    }
+    panic!("no suitable seed");
+}
+
+#[test]
+fn offers_to_a_human_never_show_their_hand() {
+    let (game, give, lacking) = ada_and_bob_trading();
+    let hands = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
+    let script =
+        format!("\noffer bob 1 {give} for 1 {lacking}\noffer bob 1 {give} for 1 {give}\nq\n");
+    let (_, game, text) = run(game, &script);
+    assert!(text.contains("Bob cannot pay that."), "{text}");
+    assert!(
+        text.contains("a resource cannot be on both sides of a trade"),
+        "{text}"
+    );
+    // Bob was never asked, and neither his hand nor his holdings were shown.
+    assert!(!text.contains("Accept?"), "{text}");
+    assert!(!text.contains("Bob's hand"), "{text}");
+    assert!(!text.contains("not enough resources"), "{text}");
+    assert_eq!(
+        (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap()),
+        hands
+    );
+}
+
+#[test]
+fn an_offer_starting_with_a_count_is_not_sent_to_a_seat_number() {
+    let (game, give, get) = main_phase_with_cards(
+        &|| vec![Seat::human("Ada"), Seat::bot("Rook"), Seat::bot("Wren")],
+        PlayerId(1),
+    );
+    let hands = game.hand(ADA).unwrap();
+    // "1" is a count here, not seat 1 (Rook) or anyone else.
+    let script = format!("offer 1 {give} for 1 {get}\noffer 2 1 {give} for 1 {get}\nq\n");
+    let (_, game, text) = run(game, &script);
+    assert!(text.contains("offer to whom?"), "{text}");
+    assert!(text.contains("players: Rook, Wren"), "{text}");
+    assert!(
+        !text.contains("accepts") && !text.contains("declines"),
+        "{text}"
+    );
+    assert_eq!(game.hand(ADA).unwrap(), hands);
+}
+
+#[test]
+fn bank_trades_take_counts_at_the_players_rate() {
+    for seed in 0..200 {
+        let mut game = ada_and_bots(seed);
+        let pick = std::cell::Cell::new(None);
+        let found = advance(&mut game, |g| {
+            let s = g.turn_state().unwrap();
+            if s.phase != Phase::Main || s.current != ADA {
+                return false;
+            }
+            let (hand, bank) = (g.hand(ADA).unwrap(), g.bank().unwrap());
+            for give in Resource::ALL {
+                let rate = g.trade_rate(ADA, give).unwrap();
+                if hand[give] >= 2 * rate
+                    && let Some(get) = Resource::ALL
+                        .into_iter()
+                        .find(|&r| r != give && bank[r] >= 2)
+                {
+                    pick.set(Some((give, get, rate)));
+                    return true;
+                }
+            }
+            false
+        });
+        let Some((give, get, rate)) = pick.get().filter(|_| found) else {
+            continue;
+        };
+        let before = game.hand(ADA).unwrap();
+        let script = format!(
+            "trade {} {give} for 1 {get}\ntrade {} {give} for 2 {get}\nq\n",
+            rate + 1,
+            2 * rate
+        );
+        let (_, game, text) = run(game, &script);
+        assert!(
+            text.contains(&format!("your bank rate for {give} is {rate}:1")),
+            "{text}"
+        );
+        let after = game.hand(ADA).unwrap();
+        assert_eq!(after[give], before[give] - 2 * rate, "{text}");
+        assert_eq!(after[get], before[get] + 2, "{text}");
+        return;
+    }
+    panic!("no seed gave Ada two bank trades");
+}
+
+// ---- input -------------------------------------------------------------------------
+
+#[test]
+fn input_that_is_not_utf8_is_refused_not_fatal() {
+    let script: &[u8] = b"\xff\xfe board\nhand\nq\n";
+    let (outcome, _, text) = run_bytes(ada_and_bots(4), script);
+    assert_eq!(outcome, Outcome::Quit, "{text}");
+    assert!(text.contains("unknown command"), "{text}");
+    assert!(text.contains("hand:"), "{text}");
+}
+
+#[test]
+fn moves_all_lists_every_move() {
+    let (_, _, text) = run(ada_and_bots(5), "moves\nmoves all\nq\n");
+    let (short, all) = text.split_once("]> moves all").unwrap();
+    assert!(
+        short.contains("… and 14 more: type 'moves all' to list every one"),
+        "{short}"
+    );
+    assert!(!short.contains("  54. "));
+    assert!(all.contains("  54. "), "{all}");
+    assert!(!all.contains("more: type"));
+}
+
+#[test]
+fn the_roll_hint_drops_charters_once_one_was_played() {
+    // A game where Ada, about to roll, may play a charter first.
+    let ready = |g: &Memory| {
+        let s = g.turn_state().unwrap();
+        s.phase == Phase::Roll
+            && s.current == ADA
+            && g.legal_actions(ADA).unwrap().iter().any(|a| {
+                matches!(
+                    a,
+                    Action::PlayWarden
+                        | Action::PlaySurveyor
+                        | Action::PlayBounty(..)
+                        | Action::PlayDecree(_)
+                )
+            })
+    };
+    for seed in 0..200 {
+        let mut probe = ada_and_bots(seed);
+        if !advance(&mut probe, ready) {
+            continue;
+        }
+        // Script the charter, then whatever it asks for, by move numbers.
+        let mut picks = Vec::new();
+        let legal = probe.legal_actions(ADA).unwrap();
+        let k = legal
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    Action::PlayWarden
+                        | Action::PlaySurveyor
+                        | Action::PlayBounty(..)
+                        | Action::PlayDecree(_)
+                )
+            })
+            .unwrap();
+        probe.apply(ADA, &legal[k]).unwrap();
+        picks.push(k + 1);
+        while phase(&probe) != Phase::Roll {
+            probe
+                .apply(ADA, &probe.legal_actions(ADA).unwrap()[0])
+                .unwrap();
+            picks.push(1);
+        }
+        if picks.len() == 1 {
+            continue; // the phase never left the roll: no new hint
+        }
+        let mut game = ada_and_bots(seed);
+        assert!(advance(&mut game, ready));
+        let mut script = picks
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        script.push_str("\nq\n");
+        let (_, _, text) = run(game, &script);
+        let (before, after) = text.split_once("played a").unwrap();
+        assert!(
+            before.contains("roll (r), or play a charter first"),
+            "{text}"
+        );
+        assert!(after.contains("Ada: roll (r)\n"), "{text}");
+        assert!(!after.contains("or play a charter"), "{text}");
+        return;
+    }
+    panic!("no seed let Ada play a charter before rolling");
 }

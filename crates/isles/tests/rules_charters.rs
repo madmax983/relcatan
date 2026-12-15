@@ -522,3 +522,55 @@ fn monuments_are_never_played_and_count_only_in_total_points() {
     assert_eq!(s.public_points(), 1);
     assert_eq!(s.total_points(), 3);
 }
+
+// ---- the deck ---------------------------------------------------------------------
+
+/// `(card_id, position, kind)` for every card in a new game's deck.
+fn deck(seed: u64) -> Vec<(i64, i64, String)> {
+    use isles::rel::{get_int, get_text};
+    use isles::schema::names as n;
+    let game = rules_support::new_game(seed, 2);
+    let db = game.database();
+    let charters = db.query(n::CHARTER).unwrap();
+    let mut out: Vec<(i64, i64, String)> = db
+        .query(n::DECK)
+        .unwrap()
+        .tuples()
+        .map(|t| {
+            let id = get_int(t, "card_id").unwrap();
+            let kind = charters
+                .tuples()
+                .find(|c| get_int(c, "card_id").unwrap() == id)
+                .map(|c| get_text(c, "kind").unwrap().to_string())
+                .unwrap();
+            (id, get_int(t, "position").unwrap(), kind)
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+#[test]
+fn card_ids_follow_the_deck_order() {
+    for (id, position, _) in deck(SEED) {
+        assert_eq!(id, position);
+    }
+}
+
+#[test]
+fn a_card_id_does_not_tell_its_kind() {
+    // Across seeds the same id holds different kinds: knowing which ids
+    // remain in the deck (or which an opponent drew) reveals no kind.
+    for id in [0_usize, 13, 20, 24] {
+        let kinds: BTreeSet<String> = (0..40).map(|seed| deck(seed)[id].2.clone()).collect();
+        assert!(kinds.len() > 1, "card {id} is always a {kinds:?}");
+    }
+    // And the deck still holds every copy of every kind.
+    let mut counts = std::collections::BTreeMap::<String, u32>::new();
+    for (_, _, kind) in deck(SEED) {
+        *counts.entry(kind).or_default() += 1;
+    }
+    for kind in CharterKind::ALL {
+        assert_eq!(counts[kind.name()], kind.copies(), "{}", kind.name());
+    }
+}

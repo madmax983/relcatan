@@ -152,7 +152,7 @@ pub fn parse_seats(text: &str) -> Result<Vec<Seat>, UsageError> {
         }
         if name.parse::<i64>().is_ok() {
             return err(format!(
-                "player name {name:?} cannot be a number (numbers are seat ids)"
+                "player name {name:?} cannot be a number (numbers at the prompt are counts and ids)"
             ));
         }
         if seats.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {

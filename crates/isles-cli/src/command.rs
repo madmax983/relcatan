@@ -23,8 +23,12 @@ pub enum Command {
     Hand,
     /// The score table.
     Scores,
-    /// The numbered list of legal moves.
-    Moves,
+    /// The numbered list of legal moves (the first [`MOVES_SHOWN`] unless
+    /// `all`).
+    Moves {
+        /// List every move, however many.
+        all: bool,
+    },
     /// Perform move number `n` of the list (1-based).
     Pick(usize),
     /// Roll the dice.
@@ -45,17 +49,22 @@ pub enum Command {
     PlayBounty(Resource, Resource),
     /// Play a decree on a resource.
     PlayDecree(Resource),
-    /// Trade with the bank at the best rate.
+    /// Trade with the bank at the best rate, once or several times.
     Trade {
         /// Handed over.
         give: Resource,
-        /// Received (one).
+        /// Received.
         get: Resource,
+        /// How many cards of `give` the player said, if they gave a count.
+        give_count: Option<u32>,
+        /// How many cards of `get` the player said, if they gave a count.
+        get_count: Option<u32>,
     },
     /// Offer a trade to another player.
     Offer {
-        /// The other player, by seat number or name (resolved by the session).
-        to: String,
+        /// The other player's name (or a unique prefix), resolved by the
+        /// session; `None` when the offer starts with a count instead.
+        to: Option<String>,
         /// What the proposer gives.
         give: Bundle,
         /// What the proposer asks for.
@@ -63,7 +72,7 @@ pub enum Command {
     },
     /// Discard cards after a 7.
     Discard(Bundle),
-    /// Move the storm, raiding `victim` (a seat number or name) if given.
+    /// Move the storm, raiding `victim` (a player's name or unique prefix) if given.
     Storm {
         /// Where the storm goes.
         tile: TileId,
@@ -111,6 +120,10 @@ fn fail<T>(msg: impl Into<String>) -> Result<T, ParseError> {
 
 /// How many log lines `log` shows without a count.
 pub const DEFAULT_LOG_LINES: usize = 12;
+
+/// How many moves `moves` lists before summarising the rest (`moves all`
+/// lists every one).
+pub const MOVES_SHOWN: usize = 40;
 
 /// Parses a resource name or unique prefix.
 ///
@@ -210,10 +223,14 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         },
         "hand" | "h" | "cards" => simple(Command::Hand),
         "scores" | "s" | "score" | "status" => simple(Command::Scores),
-        "moves" | "m" | "legal" => simple(Command::Moves),
+        "moves" | "m" | "legal" => match rest {
+            [] => Ok(Command::Moves { all: false }),
+            ["all" | "a"] => Ok(Command::Moves { all: true }),
+            _ => fail("usage: moves [all]"),
+        },
         "roll" | "r" => simple(Command::Roll),
         "build" => parse_build(rest),
-        "road" | "causeway" => Ok(Command::BuildCauseway(EdgeId(id(
+        "causeway" => Ok(Command::BuildCauseway(EdgeId(id(
             rest.first().copied(),
             "side",
             "causeway <side>",
@@ -275,7 +292,7 @@ fn parse_build(rest: &[&str]) -> Result<Command, ParseError> {
         "outpost" | "o" => Ok(Command::BuildOutpost(VertexId(id(
             target, "corner", usage,
         )?))),
-        "causeway" | "road" | "c" => Ok(Command::BuildCauseway(EdgeId(id(target, "side", usage)?))),
+        "causeway" | "c" => Ok(Command::BuildCauseway(EdgeId(id(target, "side", usage)?))),
         "citadel" => Ok(Command::Upgrade(VertexId(id(target, "corner", usage)?))),
         other => fail(format!("cannot build {other:?}; usage: {usage}")),
     }
@@ -302,25 +319,46 @@ fn parse_play(rest: &[&str]) -> Result<Command, ParseError> {
 }
 
 fn parse_trade(rest: &[&str]) -> Result<Command, ParseError> {
-    let usage = "trade <give-res> for <get-res>, e.g. trade clay for copper";
-    let words: Vec<&str> = rest
-        .iter()
-        .copied()
-        .filter(|w| w.parse::<u32>().is_err())
-        .collect();
-    match words.as_slice() {
-        [give, "for", get] => Ok(Command::Trade {
-            give: resource(give)?,
-            get: resource(get)?,
-        }),
-        _ => fail(format!("usage: {usage}")),
-    }
+    let usage = "trade [<n>] <give-res> for [<m>] <get-res>, e.g. trade clay for copper \
+                 or trade 8 clay for 2 copper";
+    let Some(split) = rest.iter().position(|w| *w == "for") else {
+        return fail(format!("usage: {usage}"));
+    };
+    let side = |words: &[&str]| -> Result<(Option<u32>, Resource), ParseError> {
+        match words {
+            [r] => Ok((None, resource(r)?)),
+            [n, r] => {
+                let n = n
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=99).contains(n))
+                    .ok_or_else(|| ParseError(format!("{n:?} is not a count; usage: {usage}")))?;
+                Ok((Some(n), resource(r)?))
+            }
+            _ => fail(format!("usage: {usage}")),
+        }
+    };
+    let (give_count, give) = side(&rest[..split])?;
+    let (get_count, get) = side(&rest[split + 1..])?;
+    Ok(Command::Trade {
+        give,
+        get,
+        give_count,
+        get_count,
+    })
 }
 
 fn parse_offer(rest: &[&str]) -> Result<Command, ParseError> {
     let usage = "offer <player> <bundle> for <bundle>, e.g. offer Rook 1 clay 1 salt for 2 grain";
-    let Some((&to, deal)) = rest.split_first() else {
+    let Some((&first, tail)) = rest.split_first() else {
         return fail(format!("usage: {usage}"));
+    };
+    // Players are named, never numbered: a leading number is a count, and
+    // the session decides whom an offer without a name goes to.
+    let (to, deal) = if first.parse::<u32>().is_ok() {
+        (None, rest)
+    } else {
+        (Some(first.to_string()), tail)
     };
     let Some(split) = deal.iter().position(|w| *w == "for") else {
         return fail(format!("missing \"for\"; usage: {usage}"));
@@ -329,11 +367,7 @@ fn parse_offer(rest: &[&str]) -> Result<Command, ParseError> {
         .map_err(|e| ParseError(format!("what you give: {e}; usage: {usage}")))?;
     let get = bundle(&deal[split + 1..])
         .map_err(|e| ParseError(format!("what you ask for: {e}; usage: {usage}")))?;
-    Ok(Command::Offer {
-        to: to.to_string(),
-        give,
-        get,
-    })
+    Ok(Command::Offer { to, give, get })
 }
 
 fn parse_storm(rest: &[&str]) -> Result<Command, ParseError> {
@@ -345,6 +379,9 @@ fn parse_storm(rest: &[&str]) -> Result<Command, ParseError> {
     let tile = TileId(id(rest.first().copied(), "hex", usage)?);
     match rest.get(1..).unwrap_or_default() {
         [] => Ok(Command::Storm { tile, victim: None }),
+        [victim] if victim.parse::<i64>().is_ok() => fail(format!(
+            "name the player to raid, not a number: e.g. storm {tile} Rook; usage: {usage}"
+        )),
         [victim] => Ok(Command::Storm {
             tile,
             victim: Some((*victim).to_string()),
@@ -361,18 +398,22 @@ Looking around
   hand (h)            your cards, charters, pieces left and bank rates
   scores (s)          points, cards, awards, deck and dice
   moves (m)           numbered legal moves; type a number to make that move
+  moves all           every legal move, however many
   costs               what everything costs
   log [n]             the last n lines of the game log
 Playing
   roll (r)            roll the dice
-  build outpost <corner>       build causeway <side> (or: road <side>)
+  build outpost <corner>       build causeway <side>
   upgrade <corner>             turn your outpost there into a citadel
   buy                          buy a charter
   play warden | play surveyor | play bounty <res> <res> | play decree <res>
-  trade <res> for <res>        with the bank, at your best rate (4:1, 3:1 or 2:1)
+  trade <res> for <res>        with the bank, at your best rate (4:1, 3:1 or 2:1);
+                               counts repeat it: trade 8 clay for 2 salt at 4:1
   offer <player> <bundle> for <bundle>    e.g. offer Rook 1 clay 1 salt for 2 grain
+                               (players by name or a unique prefix; with only
+                               one other player the name may be left out)
   discard <bundle>             after a 7, e.g. discard 2 clay 1 salt
-  storm <hex> [<player>]       move the storm and raid someone with a building there
+  storm <hex> [<name>]         move the storm and raid someone with a building there
   end (e)             end your turn
 Relvar
   relvars             every relvar of the game database with its cardinality
@@ -414,8 +455,10 @@ mod tests {
             ("h", Command::Hand),
             ("hand", Command::Hand),
             ("s", Command::Scores),
-            ("m", Command::Moves),
-            ("moves", Command::Moves),
+            ("m", Command::Moves { all: false }),
+            ("moves", Command::Moves { all: false }),
+            ("moves all", Command::Moves { all: true }),
+            ("m a", Command::Moves { all: true }),
             ("r", Command::Roll),
             ("roll", Command::Roll),
             ("buy", Command::Buy),
@@ -445,8 +488,8 @@ mod tests {
     fn building() {
         assert_eq!(ok("build outpost 12"), Command::BuildOutpost(VertexId(12)));
         assert_eq!(ok("build causeway 5"), Command::BuildCauseway(EdgeId(5)));
-        assert_eq!(ok("build road #5"), Command::BuildCauseway(EdgeId(5)));
-        assert_eq!(ok("road 5"), Command::BuildCauseway(EdgeId(5)));
+        assert_eq!(ok("build causeway #5"), Command::BuildCauseway(EdgeId(5)));
+        assert_eq!(ok("causeway 5"), Command::BuildCauseway(EdgeId(5)));
         assert_eq!(ok("outpost 3"), Command::BuildOutpost(VertexId(3)));
         assert_eq!(ok("upgrade 9"), Command::Upgrade(VertexId(9)));
         assert_eq!(ok("build citadel 9"), Command::Upgrade(VertexId(9)));
@@ -485,23 +528,51 @@ mod tests {
     }
 
     #[test]
+    fn only_the_games_own_terms_are_commands() {
+        assert!(bad("road 5").contains("unknown command"));
+        assert!(bad("build road 5").contains("cannot build"));
+        assert!(!HELP.contains("road"));
+    }
+
+    #[test]
+    fn moves_takes_only_all() {
+        assert!(bad("moves 3").contains("usage: moves [all]"));
+    }
+
+    #[test]
     fn bank_trades() {
         assert_eq!(
             ok("trade clay for copper"),
             Command::Trade {
                 give: Resource::Clay,
-                get: Resource::Copper
+                get: Resource::Copper,
+                give_count: None,
+                get_count: None,
             }
         );
         assert_eq!(
             ok("trade 4 t for 1 g"),
             Command::Trade {
                 give: Resource::Timber,
-                get: Resource::Grain
+                get: Resource::Grain,
+                give_count: Some(4),
+                get_count: Some(1),
+            }
+        );
+        assert_eq!(
+            ok("trade clay for 2 grain"),
+            Command::Trade {
+                give: Resource::Clay,
+                get: Resource::Grain,
+                give_count: None,
+                get_count: Some(2),
             }
         );
         assert!(bad("trade clay copper").contains("usage"));
-        assert!(bad("trade wool for clay").contains("not a resource"));
+        assert!(bad("trade silk for clay").contains("not a resource"));
+        assert!(bad("trade 0 clay for grain").contains("not a count"));
+        assert!(bad("trade 2 2 clay for grain").contains("usage"));
+        assert!(bad("trade clay for").contains("usage"));
     }
 
     #[test]
@@ -509,17 +580,18 @@ mod tests {
         assert_eq!(
             ok("offer Rook 1 clay 1 salt for 2 grain"),
             Command::Offer {
-                to: "rook".to_string(),
+                to: Some("rook".to_string()),
                 give: Bundle::from_pairs(&[(Resource::Clay, 1), (Resource::Salt, 1)]),
                 get: Bundle::of(Resource::Grain, 2),
             }
         );
+        // A leading number is a count, never a seat: no recipient is named.
         assert_eq!(
-            ok("offer 2 clay for timber"),
+            ok("offer 3 clay for 1 grain"),
             Command::Offer {
-                to: "2".to_string(),
-                give: Bundle::of(Resource::Clay, 1),
-                get: Bundle::of(Resource::Timber, 1),
+                to: None,
+                give: Bundle::of(Resource::Clay, 3),
+                get: Bundle::of(Resource::Grain, 1),
             }
         );
         assert!(bad("offer").contains("usage"));
@@ -542,7 +614,7 @@ mod tests {
         assert!(bundle(&["2"]).unwrap_err().0.contains("of what"));
         assert!(bundle(&["2", "3", "clay"]).is_err());
         assert!(bundle(&["0", "clay"]).is_err());
-        assert!(bundle(&["2", "wool"]).is_err());
+        assert!(bundle(&["2", "silk"]).is_err());
     }
 
     #[test]
@@ -574,12 +646,13 @@ mod tests {
             }
         );
         assert_eq!(
-            ok("move storm 4 1"),
+            ok("move storm 4 wren"),
             Command::Storm {
                 tile: TileId(4),
-                victim: Some("1".to_string())
+                victim: Some("wren".to_string())
             }
         );
+        assert!(bad("storm 4 1").contains("not a number"));
         assert!(bad("storm").contains("which hex"));
         assert!(bad("storm here").contains("not a hex number"));
         assert!(parse("storm 4 a b").is_err());

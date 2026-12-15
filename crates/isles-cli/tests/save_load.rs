@@ -93,6 +93,56 @@ fn loading_needs_a_saved_game() {
     assert!(err.to_string().contains("no saved game"), "{err}");
     let empty = tmp.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
+    std::fs::write(empty.join("notes.txt"), "mine").unwrap();
     let err = run(&["load", empty.to_str().unwrap()], "").unwrap_err();
-    assert!(format!("{err:#}").contains("no game"), "{err:#}");
+    assert!(format!("{err:#}").contains("no saved game in"), "{err:#}");
+    // Nothing was created there: the directory is as it was.
+    let entries: Vec<_> = std::fs::read_dir(&empty)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("notes.txt")]);
+}
+
+#[test]
+fn a_new_saved_game_refuses_an_existing_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("taken");
+    std::fs::create_dir(&dir).unwrap();
+    let err = run(&["new", "--save", dir.to_str().unwrap()], "q\n").unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("is not a saved Tuple Isles game"), "{msg}");
+    assert!(msg.contains("delete it"), "{msg}");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "left untouched"
+    );
+}
+
+#[test]
+fn a_failed_start_leaves_no_directory_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("game");
+    // One seat is not a game: creation fails part-way.
+    let config = isles::Config {
+        seed: 1,
+        seats: vec![isles::Seat::human("Ada")],
+    };
+    assert!(app::create_saved(&dir, &config).is_err());
+    assert!(!dir.exists());
+    assert_eq!(
+        std::fs::read_dir(tmp.path()).unwrap().count(),
+        0,
+        "no staging directory is left either"
+    );
+    // A good start creates the directory, holding a game.
+    let config = isles::Config {
+        seed: 1,
+        seats: vec![isles::Seat::human("Ada"), isles::Seat::bot("Rook")],
+    };
+    let game = app::create_saved(&dir, &config).unwrap();
+    drop(game);
+    assert!(app::load_saved(&dir).is_ok());
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
 }

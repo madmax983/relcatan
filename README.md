@@ -14,7 +14,7 @@ Tuple Isles is an original game in the hex-island trading genre: see
 
 ## Play
 
-You need a Rust toolchain (1.88 or newer).
+You need a Rust toolchain (1.89 or newer).
 
 ```bash
 cargo run --release -p isles-cli
@@ -46,26 +46,33 @@ cargo run --release -p isles-cli -- watch --seed 7 --delay 200
 - `watch` lets the bots play a whole game.
 
 At the prompt, `moves` lists every legal move with a number: type the
-number, or the command itself (`build outpost 13`, `road 51`, `roll`,
-`trade clay for grain`, `offer Rook 1 clay for 1 salt`, `play warden`,
-`end`, ...). `board`, `hand` and `scores` show the state; `help` lists
-everything. Because the game *is* a database, `relvars` and
-`query BUILDING` show you the relvars behind the board.
+number, or the command itself (`build outpost 13`, `build causeway 51`,
+`roll`, `trade clay for grain`, `offer Rook 1 clay for 1 salt`,
+`play warden`, `end`, ...); `moves all` lists every move when there are
+many. Players are named, never numbered (`offer Rook ...`,
+`storm 7 Wren`). `board`, `hand` and `scores` show the state; `help` lists
+everything. With several humans at one terminal, each hand-over waits for
+Enter before showing the next player's hand; while a human plays, the seed
+(which fixes the deck and every roll) is shown only when the game ends.
+Because the game *is* a database, `relvars` and `query BUILDING` show you
+the relvars behind the board (hiding what a player may not see: other
+hands, the deck, the seed).
 
 ```text
-                  0 2:ti  1       2
-                /   \   /   \   /   \
+                  0       1       2
+                /   \  2:ti \   /   \
               3   #0  4   #1  5   #2  6
               | dunes |claypit| marsh |
         2:gr  |       |   11  |   5   |  3:1
-              |       |   ••  |  •••• |
-              7 STORM 8       9      10
+              | STORM |   ••  |  •••• |
+              7       8       9      10
             /   \   /   \   /   \   /   \
          11   #3 12   #4 13   #5 14   #6 15
           | marsh | hills | forest| forest|
           |   10  |   8   |   4   |   8   |
           |  •••  | ••••• |  •••  | ••••• |
-     3:1 16      17      18      19      20 2:cl
+         16      17      18      19      20
+    3:1 /   \   /   \   /   \   /   \   /   \ 2:cl
 ```
 
 Hexes show their id (`#5`), terrain, number token and its odds (dots);

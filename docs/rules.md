@@ -92,10 +92,13 @@ after rolling).
 
 - **Grand Causeway** (2 points): the longest unbroken causeway of at least 5
   segments. A causeway is broken where another player has built on one of its
-  corners. To take the award from its holder you must have a *strictly*
-  longer causeway; a tie keeps it with the holder. If the holder's causeway is
-  broken and no single player has the longest qualifying causeway, nobody
-  holds it.
+  corners: it may still start or end at such a corner, but it cannot pass
+  through one. To take the award from its holder you must have a *strictly*
+  longer causeway; a tie keeps it with the holder, even after the holder's
+  causeway has been broken. If the holder no longer has a causeway of at
+  least 5, or someone else's is strictly longer, the award goes to the single
+  player with the longest qualifying causeway, or to nobody if that is tied
+  or nobody qualifies.
 - **Wardens' Banner** (2 points): the most wardens played, at least 3, with
   the same rules for ties.
 
