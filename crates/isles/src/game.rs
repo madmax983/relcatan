@@ -349,8 +349,9 @@ impl<E: StorageEngine> Game<E> {
     }
 
     /// Reopens a saved game, registering again the assertions Relvar can
-    /// only store by name and adding any constraint the save lacks (see
-    /// [`schema::reconcile`]).
+    /// only store by name and adding any relvar or constraint the save lacks
+    /// (see [`schema::reconcile`]): a save from before trade offers gets the
+    /// offer relvars, empty.
     ///
     /// # Errors
     ///
@@ -373,7 +374,7 @@ impl<E: StorageEngine> Game<E> {
         if !db.relvar_exists(n::GAME) {
             return Err(GameError::Corrupt("no game is stored here".to_string()));
         }
-        if let Some(name) = schema::relvar_names()
+        if let Some(name) = schema::required_relvar_names()
             .into_iter()
             .find(|name| !db.relvar_exists(name))
         {
@@ -697,6 +698,9 @@ fn initial_state(island: &Island, config: &Config) -> Result<Vec<(&'static str, 
         n::DICE,
         n::DISCARD_DUE,
         n::WINNER,
+        n::OFFER,
+        n::OFFER_LINE,
+        n::OFFERED,
     ] {
         put(name, Vec::new())?;
     }

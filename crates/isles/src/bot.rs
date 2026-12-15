@@ -20,11 +20,24 @@
 //!   its own; raid the leader, else whoever holds most cards.
 //! - **Main:** citadel, outpost, a causeway that takes the Grand Causeway,
 //!   a useful bounty or decree, a bank trade that completes a build this
-//!   turn (or, holding more than 7 cards, one that brings a goal closer), a
-//!   causeway towards a free corner (capped), a surveyor, a charter, a
-//!   warden, and finally end the turn.
+//!   turn, a trade offer to another player (see below), with more than 7
+//!   cards a bank trade that brings a goal closer, a causeway towards a free
+//!   corner (capped), a surveyor, a charter, a warden, and finally end the
+//!   turn.
+//! - **Offer** (when another player's offer awaits the bot's answer):
+//!   accept if [`accepts_trade`] says so and it can pay; otherwise decline.
 //!
-//! [`accepts_trade`] answers trades offered by other players.
+//! **Proposing trades.** When the bot is one or two cards short of a goal
+//! and holds cards that goal does not need, it offers one of them (or two,
+//! for one card it lacks) to an opponent it has not asked this turn and who
+//! is not close to winning. It only makes offers that bring its own goals
+//! closer. The partner is chosen from public information alone: enough
+//! cards in hand and buildings that yield what it asks for. It never looks
+//! at the partner's hand, because an offer is public and choosing by the
+//! hand would tell the table what that player holds; so some offers are
+//! declined, and the bot makes at most one offer a turn.
+//! It never loops: each offer is recorded in `OFFERED` for the rest of the
+//! turn, and the rules allow [`crate::cost::OFFERS_PER_TURN`] offers a turn.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -37,34 +50,67 @@ use crate::domain::{
 };
 use crate::error::{GameError, Result};
 use crate::game::{Game, TurnState};
-use crate::queries::{Score, longest_trail, resource_named};
+use crate::queries::{Offer, Score, longest_trail, resource_named};
 use crate::rel::{get_count, get_int, get_text};
 use crate::schema::names as n;
 
 /// Chooses a move for `p`, who must be one of [`Game::awaiting`].
 ///
-/// The move is always one of the moves [`Game::legal_actions`] lists, so
-/// applying it succeeds. It is never a [`Action::PlayerTrade`], and the same game state
-/// always gives the same move.
+/// The move is one of the moves [`Game::legal_actions`] lists, or an
+/// [`Action::OfferTrade`] (which `legal_actions` never lists, its variety
+/// being unbounded); either way applying it succeeds. Answering a pending
+/// offer, it accepts exactly when [`accepts_trade`] does and it can pay.
+/// The same game state always gives the same move.
 ///
 /// # Errors
 ///
 /// A database error, or [`GameError::IllegalMove`] if `p` has no move.
 pub fn choose<E: StorageEngine>(game: &Game<E>, p: PlayerId) -> Result<Action> {
     let legal = game.legal_actions(p)?;
-    if legal.len() <= 1 {
-        return legal
-            .into_iter()
-            .next()
-            .ok_or_else(|| GameError::IllegalMove(format!("player {p} has no move")));
+    if legal.is_empty() {
+        return Err(GameError::IllegalMove(format!("player {p} has no move")));
+    }
+    let phase = game.turn_state()?.phase;
+    if phase == Phase::Offer {
+        return answer(game, p, &legal);
+    }
+    // In the main phase a trade offer is open even when only one move is
+    // listed.
+    if legal.len() == 1 && phase != Phase::Main {
+        return Ok(legal[0].clone());
     }
     let view = View::read(game, p)?;
     let pick = view.pick(&legal);
     Ok(pick.unwrap_or_else(|| fallback(&legal)))
 }
 
+/// The answer of responder `p` to the pending offer.
+fn answer<E: StorageEngine>(game: &Game<E>, p: PlayerId, legal: &[Action]) -> Result<Action> {
+    let accept = match game.offer()? {
+        // The responder receives what the proposer gives, and pays what the
+        // proposer gets.
+        Some(Offer {
+            proposer,
+            give,
+            get,
+            ..
+        }) => {
+            legal.contains(&Action::AcceptTrade) && accepts_trade(game, p, proposer, &give, &get)?
+        }
+        None => false,
+    };
+    Ok(if accept {
+        Action::AcceptTrade
+    } else {
+        Action::DeclineTrade
+    })
+}
+
 /// Whether bot `responder` accepts a trade offered by `proposer`, in which
 /// `responder` would receive `receive` and hand over `pay`.
+///
+/// For a pending [`Offer`], `receive` is the offer's `give` and `pay` its
+/// `get`.
 ///
 /// The bot accepts when it can pay, the proposer is not close to winning
 /// (fewer than 8 public points), and the trade either brings its hand closer
@@ -83,22 +129,7 @@ pub fn accepts_trade<E: StorageEngine>(
     if responder == proposer {
         return Ok(false);
     }
-    let hand = game.hand(responder)?;
-    let Some(after) = hand.checked_sub(pay).and_then(|h| h.checked_add(receive)) else {
-        return Ok(false);
-    };
-    let proposer_points = game
-        .scores()?
-        .iter()
-        .find(|s| s.player == proposer)
-        .map_or(0, Score::public_points);
-    if proposer_points >= NEAR_WIN {
-        return Ok(false);
-    }
-    let goals = View::read(game, responder)?.goals();
-    let before = goal_progress(&hand, &goals);
-    let gained = goal_progress(&after, &goals);
-    Ok(gained > before || (receive.total() > pay.total() && gained >= before))
+    Ok(View::read(game, responder)?.accepts(proposer, receive, pay))
 }
 
 /// Public points from which a player is treated as about to win.
@@ -255,6 +286,7 @@ fn shed_step(
 }
 
 /// A snapshot of everything the bot looks at, read once per decision.
+#[derive(Clone)]
 struct View {
     /// The seat deciding.
     me: PlayerId,
@@ -290,6 +322,8 @@ struct View {
     deck: usize,
     /// Scarcity weight of each resource (percent; 100 is average).
     weights: [i64; 5],
+    /// The players the current player has made offers to this turn.
+    offered: Vec<PlayerId>,
 }
 
 impl View {
@@ -379,7 +413,27 @@ impl View {
             awards: game.awards()?,
             deck: game.deck_size()?,
             weights,
+            offered: game.offers_made()?,
         })
+    }
+
+    /// Whether the bot, receiving `receive` from `proposer` and paying
+    /// `pay`, accepts (see [`accepts_trade`]).
+    fn accepts(&self, proposer: PlayerId, receive: &Bundle, pay: &Bundle) -> bool {
+        if proposer == self.me {
+            return false;
+        }
+        let hand = self.hand();
+        let Some(after) = hand.checked_sub(pay).and_then(|h| h.checked_add(receive)) else {
+            return false;
+        };
+        if self.score(proposer).map_or(0, Score::public_points) >= NEAR_WIN {
+            return false;
+        }
+        let goals = self.goals();
+        let before = goal_progress(&hand, &goals);
+        let gained = goal_progress(&after, &goals);
+        gained > before || (receive.total() > pay.total() && gained >= before)
     }
 
     // ---- reading the board ------------------------------------------------
@@ -706,7 +760,8 @@ impl View {
             Phase::Discard => self.pick_discard(legal),
             Phase::MoveStorm => self.pick_storm(legal),
             Phase::Main => Some(self.pick_main(legal)),
-            Phase::Over => None,
+            // Answered by `answer`, before a view is read.
+            Phase::Offer | Phase::Over => None,
         }
     }
 
@@ -783,6 +838,7 @@ impl View {
         self.main_build(legal)
             .or_else(|| self.main_charter_gain(legal))
             .or_else(|| self.main_trade(legal))
+            .or_else(|| self.main_propose(legal))
             .or_else(|| self.main_shed(legal))
             .or_else(|| self.main_causeway(legal))
             .or_else(|| self.main_buy(legal))
@@ -881,6 +937,96 @@ impl View {
         })
     }
 
+    /// A trade offer to another player for a card a goal lacks, when the
+    /// bot is at most two cards short of it: the first candidate (goals in
+    /// [`View::trade_targets`] order, then [`offer_candidates`] order, then
+    /// seat order) that brings the bot's goals closer and that the partner
+    /// would accept. Partners are opponents not asked this turn and not
+    /// close to winning.
+    fn main_propose(&self, legal: &[Action]) -> Option<Action> {
+        // One offer a turn: the bot cannot see whether a partner can pay,
+        // so it does not pester the table with guesses.
+        if self.state.phase != Phase::Main || !self.offered.is_empty() {
+            return None;
+        }
+        // Partners are judged from what the table can see: their points,
+        // their card count and what their buildings yield. Never their
+        // hand: an offer is public, so choosing by the hand would tell
+        // everyone what the partner holds.
+        let partners: Vec<PlayerId> = self
+            .scores
+            .values()
+            .filter(|s| {
+                s.player != self.me
+                    && !self.offered.contains(&s.player)
+                    && s.public_points() < NEAR_WIN
+            })
+            .map(|s| s.player)
+            .collect();
+        if partners.is_empty() {
+            return None;
+        }
+        let hand = self.hand();
+        let goals = self.goals();
+        let now = goal_progress(&hand, &goals);
+        for target in self.trade_targets(legal) {
+            if !(1..=2).contains(&deficit(&hand, &target)) {
+                continue;
+            }
+            for (give, get) in offer_candidates(&hand, &target) {
+                let better = hand
+                    .checked_sub(&give)
+                    .and_then(|h| h.checked_add(&get))
+                    .is_some_and(|after| goal_progress(&after, &goals) > now);
+                if !better {
+                    continue;
+                }
+                if let Some(with) = self.likely_partner(&partners, &give, &get) {
+                    return Some(Action::OfferTrade { with, give, get });
+                }
+            }
+        }
+        None
+    }
+
+    /// The partner most likely to hold `get` and want `give`, judged only
+    /// from public information: they must hold at least as many cards as
+    /// asked for, their buildings must yield every resource asked for and
+    /// none of those offered. The one whose buildings yield most of what is
+    /// asked wins; ties go to the lower seat.
+    fn likely_partner(
+        &self,
+        partners: &[PlayerId],
+        give: &Bundle,
+        get: &Bundle,
+    ) -> Option<PlayerId> {
+        partners
+            .iter()
+            .filter_map(|&p| {
+                let cards = self.hands.get(&p).map_or(0, Bundle::total);
+                if cards < get.total() {
+                    return None;
+                }
+                let yields = self.production(p);
+                if Resource::ALL
+                    .into_iter()
+                    .any(|r| give[r] > 0 && yields[r.index()] > 0)
+                {
+                    return None;
+                }
+                let mut score = 0;
+                for r in Resource::ALL.into_iter().filter(|&r| get[r] > 0) {
+                    if yields[r.index()] == 0 {
+                        return None;
+                    }
+                    score += yields[r.index()];
+                }
+                Some((std::cmp::Reverse(score), p))
+            })
+            .min()
+            .map(|(_, p)| p)
+    }
+
     /// With more than 7 cards (a 7 would cost half of them), one bank trade
     /// of spare cards towards a goal, even if it does not finish it. Every
     /// such trade shrinks the hand, so they cannot go on forever.
@@ -968,6 +1114,39 @@ impl View {
                 .any(|s| s.player != self.me && s.cards > 0);
         worth_it.then_some(Action::PlayWarden)
     }
+}
+
+/// Offers towards `target`, best first: `(give, get)` pairs asking for one
+/// card `target` lacks, giving cards it does not need: one for one, then two
+/// for one. Resources are tried in [`Resource::ALL`] order, so the list is
+/// deterministic. Empty when nothing is lacking or nothing is spare.
+fn offer_candidates(hand: &Bundle, target: &Bundle) -> Vec<(Bundle, Bundle)> {
+    let lacking: Vec<Resource> = Resource::ALL
+        .into_iter()
+        .filter(|&r| hand[r] < target[r])
+        .collect();
+    let spare = |r: Resource| hand[r].saturating_sub(target[r]);
+    let spares: Vec<Resource> = Resource::ALL
+        .into_iter()
+        .filter(|&r| spare(r) > 0)
+        .collect();
+    let mut out = Vec::new();
+    for &want in &lacking {
+        let get = Bundle::of(want, 1);
+        out.extend(spares.iter().map(|&r| (Bundle::of(r, 1), get)));
+    }
+    for &want in &lacking {
+        let get = Bundle::of(want, 1);
+        for (i, &a) in spares.iter().enumerate() {
+            if spare(a) >= 2 {
+                out.push((Bundle::of(a, 2), get));
+            }
+            for &b in &spares[i + 1..] {
+                out.push((Bundle::from_pairs(&[(a, 1), (b, 1)]), get));
+            }
+        }
+    }
+    out
 }
 
 /// Weights each resource by how rare it is on this island: the average pips
@@ -1077,6 +1256,30 @@ mod tests {
             shed_step(&paid, &cost::CITADEL, &[4; 5], &Bundle([19; 5])),
             None
         );
+    }
+
+    #[test]
+    fn offer_candidates_ask_for_what_is_lacking_and_give_what_is_spare() {
+        // An outpost lacks grain; two timber and a copper are spare.
+        let hand = Bundle::from_pairs(&[(Timber, 3), (Clay, 1), (Salt, 1), (Copper, 1)]);
+        let grain = Bundle::of(Grain, 1);
+        assert_eq!(
+            offer_candidates(&hand, &cost::OUTPOST),
+            vec![
+                (Bundle::of(Timber, 1), grain),
+                (Bundle::of(Copper, 1), grain),
+                (Bundle::of(Timber, 2), grain),
+                (Bundle::from_pairs(&[(Timber, 1), (Copper, 1)]), grain),
+            ]
+        );
+        for (give, get) in offer_candidates(&hand, &cost::OUTPOST) {
+            assert!(hand.covers(&give));
+            assert!(Resource::ALL.iter().all(|&r| give[r] == 0 || get[r] == 0));
+        }
+        // Nothing spare, or nothing lacking: no offer.
+        let none: [(Bundle, Bundle); 0] = [];
+        assert_eq!(offer_candidates(&cost::CAUSEWAY, &cost::OUTPOST), none);
+        assert_eq!(offer_candidates(&Bundle([2; 5]), &cost::OUTPOST), none);
     }
 
     #[test]

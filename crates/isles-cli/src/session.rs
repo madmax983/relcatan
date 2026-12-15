@@ -4,6 +4,11 @@
 //! persistent engine) and over its input and output, so tests can script a
 //! whole game. It keeps no game state of its own between moves: every
 //! answer is read from the relvars when it is needed.
+//!
+//! Trades between players are offers stored in the game: `offer` makes one
+//! ([`Action::OfferTrade`]), and while it is pending the game awaits only
+//! the player it was made to. A bot answers with [`bot::choose`]; a human
+//! is handed the keyboard (on a hotseat) and asked `Accept? (y/n)`.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -330,22 +335,15 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
         ))
     }
 
-    /// Introduces `p`'s decision: on a hotseat hand-over, a banner and a
-    /// wait for Enter before anything private is printed; then the board,
-    /// the hand and a hint as needed. Returns `false` if the input ended
-    /// while waiting.
-    fn announce(&mut self, p: PlayerId) -> Result<bool> {
-        let state = self.game.turn_state()?;
-        let key = (p, state.turn, state.phase);
-        if self.announced == Some(key) {
-            return Ok(true);
-        }
-        let style = self.style();
+    /// On a hotseat hand-over to `p`, a banner and a wait for Enter before
+    /// anything private is printed. Returns `false` if the input ended while
+    /// waiting.
+    fn hand_over(&mut self, p: PlayerId) -> Result<bool> {
         let handover = self.cast.humans() > 1 && self.last_human != Some(p);
         if handover {
             let name = self.cast.name(p);
             let banner = format!("════ {name}'s move — pass the keyboard; others look away ════");
-            let line = style.paint(&banner, self.cast.color(p));
+            let line = self.style().paint(&banner, self.cast.color(p));
             self.say(&line)?;
             write!(self.out, "(press Enter when {name} is at the keyboard) ")?;
             self.out.flush()?;
@@ -354,6 +352,22 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             }
         }
         self.last_human = Some(p);
+        Ok(true)
+    }
+
+    /// Introduces `p`'s decision: the hand-over (see [`Self::hand_over`]),
+    /// then the board, the hand and a hint as needed. Returns `false` if the
+    /// input ended while waiting.
+    fn announce(&mut self, p: PlayerId) -> Result<bool> {
+        let state = self.game.turn_state()?;
+        let key = (p, state.turn, state.phase);
+        if self.announced == Some(key) {
+            return Ok(true);
+        }
+        let style = self.style();
+        if !self.hand_over(p)? {
+            return Ok(false);
+        }
         let fresh_turn = self
             .announced
             .is_none_or(|(q, turn, _)| q != p || turn != state.turn);
@@ -401,12 +415,16 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
                 "place {} free causeway(s): build causeway <side>",
                 state.free_causeways
             ),
+            Phase::Offer => "answer the trade offer: accept (y) or decline (n)".to_string(),
             Phase::Over => "the game is over".to_string(),
         })
     }
 
     /// One prompt for human `p`. Returns an outcome when the session ends.
     fn human_step(&mut self, p: PlayerId) -> Result<Option<Outcome>> {
+        if self.game.turn_state()?.phase == Phase::Offer {
+            return self.answer_offer(p);
+        }
         if !self.announce(p)? {
             return self.input_closed().map(Some);
         }
@@ -696,6 +714,73 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             .join(", ")
     }
 
+    /// Human `p` answers the pending offer: after the hand-over, their hand
+    /// and the terms, then `Accept? (y/n)`. A responder who cannot pay is
+    /// told so (only them: the offer itself never says) and may only
+    /// decline. Returns an outcome when the session ends.
+    fn answer_offer(&mut self, p: PlayerId) -> Result<Option<Outcome>> {
+        let offer = self
+            .game
+            .offer()?
+            .context("the game awaits an answer but no offer is pending")?;
+        if !self.hand_over(p)? {
+            return self.input_closed().map(Some);
+        }
+        let state = self.game.turn_state()?;
+        // Whoever moves next is announced afresh (a hotseat hand-over back
+        // to the proposer included).
+        self.announced = Some((p, state.turn, Phase::Offer));
+        let style = self.style();
+        let hand = self.hand_text(p)?;
+        self.say(&hand)?;
+        let terms = format!(
+            "{}: {} offers you {} for your {}.",
+            self.cast.painted(p, style),
+            self.cast.painted(offer.proposer, style),
+            render::bundle(&offer.give, style),
+            render::bundle(&offer.get, style)
+        );
+        if !self.game.legal_actions(p)?.contains(&Action::AcceptTrade) {
+            self.say(&format!(
+                "{terms} You cannot pay that, so you can only decline."
+            ))?;
+            write!(self.out, "(press Enter to decline) ")?;
+            self.out.flush()?;
+            let Some(line) = self.read_line()? else {
+                return self.input_closed().map(Some);
+            };
+            if matches!(line.trim().to_ascii_lowercase().as_str(), "q" | "quit") {
+                self.goodbye()?;
+                return Ok(Some(Outcome::Quit));
+            }
+            self.act(p, &Action::DeclineTrade)?;
+            return Ok(None);
+        }
+        loop {
+            write!(self.out, "{terms} Accept? (y/n) ")?;
+            self.out.flush()?;
+            let Some(line) = self.read_line()? else {
+                return self.input_closed().map(Some);
+            };
+            let answer = match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => Action::AcceptTrade,
+                "n" | "no" => Action::DeclineTrade,
+                "q" | "quit" => {
+                    self.goodbye()?;
+                    return Ok(Some(Outcome::Quit));
+                }
+                _ => {
+                    self.warn("answer y to accept the trade or n to decline it")?;
+                    continue;
+                }
+            };
+            self.act(p, &answer)?;
+            return Ok(None);
+        }
+    }
+
+    /// Human `p` offers `give` for `get`; the game then awaits the other
+    /// player's answer (see [`Self::answer_offer`]).
     fn offer(
         &mut self,
         p: PlayerId,
@@ -725,39 +810,10 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
                 render::bundle(&hand, style)
             ));
         }
-        let name = self.cast.painted(with, style);
-        let accepted = if self.is_bot(with) {
-            bot::accepts_trade(&self.game, with, p, &give, &get)?
-        } else {
-            // Ask only if they can pay, and never show their hand.
-            if !self.game.hand(with)?.covers(&get) {
-                return self.say(&format!("{name} cannot pay that."));
-            }
-            let question = format!(
-                "{name}: {} offers you {} for your {}. Accept? (y/n) ",
-                self.cast.painted(p, style),
-                render::bundle(&give, style),
-                render::bundle(&get, style)
-            );
-            write!(self.out, "{question}")?;
-            self.out.flush()?;
-            let answer = self.read_line()?.unwrap_or_default();
-            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-        };
-        if !accepted {
-            return self.say(&format!("{name} declines."));
-        }
-        match self.game.apply(p, &Action::PlayerTrade { with, give, get }) {
-            Ok(events) => {
-                self.say(&format!("{name} accepts."))?;
-                self.show_events(&events, p)
-            }
-            // The responder's side: say so without their holdings.
-            Err(GameError::CannotAfford { need, .. }) if need == get => {
-                self.warn(&format!("{} cannot pay that", self.cast.name(with)))
-            }
-            Err(e) => self.refuse(&e),
-        }
+        // Whether `with` can pay is theirs to know: the offer is made
+        // either way, and they answer it.
+        self.act(p, &Action::OfferTrade { with, give, get })
+            .map(drop)
     }
 
     fn storm(&mut self, p: PlayerId, tile: TileId, victim: Option<&str>) -> Result<()> {

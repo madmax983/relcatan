@@ -17,11 +17,12 @@ use crate::error::{GameError, Result};
 use crate::game::{Changes, Game, TurnState};
 use crate::kernel;
 use crate::rel::{int, relation, row, text};
-use crate::schema::{heading, names as n};
+use crate::schema::{heading, names as n, side};
 
 impl<E: StorageEngine> Game<E> {
-    /// Players who may move now: the current player, or during a discard,
-    /// everyone who still owes one. Empty once the game is over.
+    /// Players who may move now: the current player; during a discard,
+    /// everyone who still owes one; while a trade offer is pending, only the
+    /// player it was made to. Empty once the game is over.
     ///
     /// # Errors
     ///
@@ -31,8 +32,14 @@ impl<E: StorageEngine> Game<E> {
         Ok(match state.phase {
             Phase::Over => Vec::new(),
             Phase::Discard => self.discards_due()?.into_keys().collect(),
+            Phase::Offer => self.responder()?.into_iter().collect(),
             _ => vec![state.current],
         })
+    }
+
+    /// The player the pending offer was made to.
+    fn responder(&self) -> Result<Option<PlayerId>> {
+        Ok(self.offer()?.map(|o| o.responder))
     }
 
     /// Plays `action` for `actor`.
@@ -62,10 +69,10 @@ impl<E: StorageEngine> Game<E> {
         if state.phase == Phase::Over {
             return Err(GameError::GameOver);
         }
-        let may_move = if state.phase == Phase::Discard {
-            self.discards_due()?.contains_key(&actor)
-        } else {
-            actor == state.current
+        let may_move = match state.phase {
+            Phase::Discard => self.discards_due()?.contains_key(&actor),
+            Phase::Offer => self.responder()? == Some(actor),
+            _ => actor == state.current,
         };
         if !may_move {
             return Err(GameError::NotYourMove(actor));
@@ -95,9 +102,11 @@ impl<E: StorageEngine> Game<E> {
             (Phase::Main, Action::BankTrade { give, get }) => {
                 self.bank_trade(state, *give, *get)?
             }
-            (Phase::Main, Action::PlayerTrade { with, give, get }) => {
-                self.player_trade(state, *with, give, get)?
+            (Phase::Main, Action::OfferTrade { with, give, get }) => {
+                self.offer_trade(state, *with, give, get)?
             }
+            (Phase::Offer, Action::AcceptTrade) => self.answer_offer(state, true)?,
+            (Phase::Offer, Action::DeclineTrade) => self.answer_offer(state, false)?,
             (Phase::Main, Action::EndTurn) => self.end_turn(state)?,
             (phase, action) => {
                 return Err(GameError::WrongPhase {
@@ -579,7 +588,10 @@ impl<E: StorageEngine> Game<E> {
         self.commit(ch)
     }
 
-    fn player_trade(
+    /// Records an offer from the current player to `with` and waits for
+    /// their answer. Whether `with` could pay is deliberately not checked
+    /// (that would reveal their hand); only an acceptance needs it.
+    fn offer_trade(
         &mut self,
         state: TurnState,
         with: PlayerId,
@@ -587,9 +599,14 @@ impl<E: StorageEngine> Game<E> {
         get: &Bundle,
     ) -> Result<Vec<Event>> {
         let p = state.current;
-        if with == p || !self.players()?.iter().any(|q| q.id == with) {
+        if with == p {
+            return Err(GameError::IllegalMove(
+                "you cannot trade with yourself".to_string(),
+            ));
+        }
+        if !self.players()?.iter().any(|q| q.id == with) {
             return Err(GameError::IllegalMove(format!(
-                "cannot trade with player {with}"
+                "there is no player {with} to trade with"
             )));
         }
         if give.is_empty() || get.is_empty() {
@@ -602,21 +619,98 @@ impl<E: StorageEngine> Game<E> {
                 "a resource cannot be on both sides of a trade".to_string(),
             ));
         }
-        let mut ledger = self.ledger()?;
-        ledger.transfer(p, with, give)?;
-        ledger.transfer(with, p, get)?;
+        let made = self.offers_made()?.len() as u32;
+        if made >= cost::OFFERS_PER_TURN {
+            return Err(GameError::IllegalMove(format!(
+                "you have made {made} offers this turn, the most allowed; \
+                 trade with the bank or end your turn"
+            )));
+        }
+        let hand = self.hand(p)?;
+        if !hand.covers(give) {
+            return Err(GameError::CannotAfford {
+                need: *give,
+                have: hand,
+            });
+        }
         let mut ch = Changes::new(state);
-        ch.ledger = Some(ledger);
-        ch.event(Event::Transferred {
-            to: Some(with),
-            from: Some(p),
-            bundle: *give,
+        ch.insert(
+            n::OFFER,
+            row(&[int("game_id", 1), int("responder", with.0)])?,
+        )?;
+        for (which, bundle) in [(side::GIVE, give), (side::GET, get)] {
+            for (r, k) in bundle.iter() {
+                ch.insert(
+                    n::OFFER_LINE,
+                    row(&[
+                        int("game_id", 1),
+                        text("side", which),
+                        text("resource", r.name()),
+                        int("amount", i64::from(k)),
+                    ])?,
+                )?;
+            }
+        }
+        ch.insert(
+            n::OFFERED,
+            row(&[
+                int("offer_no", i64::from(made + 1)),
+                int("responder", with.0),
+            ])?,
+        )?;
+        ch.state.phase = Phase::Offer;
+        ch.event(Event::Offered {
+            proposer: p,
+            responder: with,
+            give: *give,
+            get: *get,
         });
-        ch.event(Event::Transferred {
-            to: Some(p),
-            from: Some(with),
-            bundle: *get,
-        });
+        self.commit(ch)
+    }
+
+    /// The responder accepts (both sides change hands) or declines the
+    /// pending offer; either way it is withdrawn and play returns to the
+    /// main phase.
+    fn answer_offer(&mut self, state: TurnState, accept: bool) -> Result<Vec<Event>> {
+        let offer = self
+            .offer()?
+            .ok_or_else(|| GameError::Corrupt("the offer phase has no offer".to_string()))?;
+        let (proposer, responder) = (offer.proposer, offer.responder);
+        let mut ch = Changes::new(state);
+        if accept {
+            let mut ledger = self.ledger()?;
+            ledger.transfer(responder, proposer, &offer.get)?;
+            // `offer_within_the_proposers_hand` makes this infallible; were
+            // it not, the error must not show the proposer's hand.
+            ledger
+                .transfer(proposer, responder, &offer.give)
+                .map_err(|_| {
+                    GameError::Corrupt("the proposer no longer holds the offered cards".to_string())
+                })?;
+            ch.ledger = Some(ledger);
+            ch.event(Event::OfferAccepted {
+                proposer,
+                responder,
+            });
+            ch.event(Event::Transferred {
+                to: Some(responder),
+                from: Some(proposer),
+                bundle: offer.give,
+            });
+            ch.event(Event::Transferred {
+                to: Some(proposer),
+                from: Some(responder),
+                bundle: offer.get,
+            });
+        } else {
+            ch.event(Event::OfferDeclined {
+                proposer,
+                responder,
+            });
+        }
+        ch.replace(n::OFFER_LINE, relation(heading(n::OFFER_LINE), [])?);
+        ch.replace(n::OFFER, relation(heading(n::OFFER), [])?);
+        ch.state.phase = Phase::Main;
         self.commit(ch)
     }
 
@@ -631,6 +725,8 @@ impl<E: StorageEngine> Game<E> {
         ch.state.charter_played = false;
         ch.state.free_causeways = 0;
         ch.replace(n::DICE, relation(heading(n::DICE), [])?);
+        // The next player starts with a fresh allowance of offers.
+        ch.replace(n::OFFERED, relation(heading(n::OFFERED), [])?);
         ch.event(Event::TurnBegan {
             player: next,
             turn: ch.state.turn,
@@ -731,6 +827,8 @@ impl<E: StorageEngine> Game<E> {
         }
         let mut ch = Changes::new(state);
         ch.state.phase = Phase::Over;
+        // A surveyor's free causeways still owed are forfeit.
+        ch.state.free_causeways = 0;
         ch.insert(n::WINNER, row(&[int("player_id", p.0)])?)?;
         ch.event(Event::Won(p));
         self.commit(ch)
@@ -738,9 +836,12 @@ impl<E: StorageEngine> Game<E> {
 
     // ---- legal moves ------------------------------------------------------------------
 
-    /// Every move `p` can make now, except trades with other players (their
-    /// variety is unbounded; [`Action::PlayerTrade`] is always worth trying
-    /// in the main phase).
+    /// Every move `p` can make now, except trade offers to other players
+    /// (their variety is unbounded; [`Action::OfferTrade`] is always worth
+    /// trying in the main phase, until the turn's offers are used up).
+    ///
+    /// While an offer is pending, its responder may decline it, and accept
+    /// it only if they hold what it asks for.
     ///
     /// Each listed move succeeds if applied now.
     ///
@@ -754,6 +855,15 @@ impl<E: StorageEngine> Game<E> {
             if let Some(&owed) = self.discards_due()?.get(&p) {
                 let hand = self.hand(p)?;
                 discards(&hand, owed, 0, &mut Bundle::default(), &mut out);
+            }
+            return Ok(out);
+        }
+        if state.phase == Phase::Offer {
+            if let Some(offer) = self.offer()?.filter(|o| o.responder == p) {
+                if self.hand(p)?.covers(&offer.get) {
+                    out.push(Action::AcceptTrade);
+                }
+                out.push(Action::DeclineTrade);
             }
             return Ok(out);
         }
@@ -808,7 +918,7 @@ impl<E: StorageEngine> Game<E> {
                 }
             }
             Phase::Main => out.extend(self.main_phase_actions(&state)?),
-            Phase::Discard | Phase::Over => {}
+            Phase::Discard | Phase::Offer | Phase::Over => {}
         }
         Ok(out)
     }

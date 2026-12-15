@@ -45,3 +45,18 @@ fn a_watch_stops_at_the_turn_limit() {
     assert!(text.contains("Rook") && text.contains("Wren"));
     assert!(!text.contains("Finch"));
 }
+
+#[test]
+fn a_watch_shows_bots_trading_with_each_other() {
+    let (_, text) = watch("watch --seed 7 --players 3 --max-turns 1500");
+    let offer = text
+        .lines()
+        .find(|l| l.contains(" offers "))
+        .unwrap_or_else(|| panic!("no offer in the watch: {text}"));
+    assert!(offer.contains(" for "), "{offer}");
+    // Every offer is answered, publicly.
+    let offers = text.matches(" offers ").count();
+    let answers = text.matches("'s offer").count();
+    assert_eq!(offers, answers, "{text}");
+    assert!(text.contains(" accepts "), "{text}");
+}

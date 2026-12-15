@@ -1,7 +1,7 @@
 # Tuple Isles
 
 A hex-island trading and building game for two to four players, played in the
-terminal, whose **entire state lives in [Relvar](https://github.com/madmax983/relvar)**,
+terminal or in a desktop window, whose **entire state lives in [Relvar](https://github.com/madmax983/relvar)**,
 a relational database built on C.J. Date and Hugh Darwen's *The Third Manifesto*.
 
 Settle the island, collect timber, clay, salt, grain and copper when the dice
@@ -78,6 +78,81 @@ hands, the deck, the seed).
 Hexes show their id (`#5`), terrain, number token and its odds (dots);
 corners and sides carry the ids you build on, and harbors sit on the coast.
 
+
+## Desktop UI
+
+`tuple-isles-gui` plays the same game in a window drawn with
+[gpui](https://www.gpui.rs/). It needs Rust 1.100 or newer (the terminal
+game still builds with 1.89):
+
+```bash
+cargo run --release -p isles-gui
+```
+
+It takes the same arguments as the terminal game, plus `--delay MS` (the
+pause before each bot move; 600 by default, 400 when watching):
+
+```bash
+cargo run --release -p isles-gui -- --seed 42 --players "Ada:human,Bo:human,Rook:bot"
+```
+
+```bash
+cargo run --release -p isles-gui -- --save my-game
+```
+
+```bash
+cargo run --release -p isles-gui -- load my-game
+```
+
+```bash
+cargo run --release -p isles-gui -- watch --seed 7 --delay 200
+```
+
+Games saved by either program can be loaded by the other.
+
+**Controls.** The island shows terrain colours, number tokens (6 and 8 in
+red, with dots for their odds), harbors with their rates and the storm.
+Corners, sides and hexes you may click now are highlighted in yellow:
+place your setup outposts and causeways, choose a build mode in the panel
+(or press `1` causeway, `2` outpost, `3` citadel) and click where to build,
+or click a hex to move the storm (and a name to choose whom it raids, or
+`1`-`4`). The panel on the right holds your hand (resources, charters,
+pieces left, your harbor rates), the scores (public points for rivals, `+`
+when they may hold hidden monuments), the awards, the bank, the dice and
+the log. Buttons and keys: `R` roll, `E` end the turn, `B` buy a charter,
+`W` play a warden, `S` play a surveyor, Bounty... and Decree... open their
+pickers, the bank row trades at your best rate, and when you must discard,
+pick cards with `-`/`+`, or press `A` to pick for you and `Enter` to
+discard. `Esc` cancels a half-made choice.
+
+**Trading with players.** In your main phase, *Offer a trade...* (or `T`)
+opens the offer picker: choose whom to ask (their card count is shown,
+never their cards), what you give (only cards you hold) and what you ask
+for, with `-`/`+` per resource, then *Send the offer* (or `Enter`). You may
+make 3 offers a turn; after that the button says so. An offer made to you
+shows its terms with *Accept* (`Y`) and *Decline* (`N`); if you cannot pay,
+only you are told so and you can only decline. With several humans, the
+keyboard is handed to the player asked ("Pass to NAME" names the offer)
+and back to the proposer after the answer. Every offer and answer, bots'
+included, appears over the board and is highlighted in the log, so a
+`watch` game shows the bots trading with each other.
+
+With several humans, the window shows "Pass to NAME" between their turns
+(and between an offer and its answer) and reveals a hand only when that
+player clicks (or presses `Space`; not `Enter`, which also sends moves, so
+pressing it twice never skips the hand-over); the seed is shown only when no human plays or the game is over. The game-over
+screen shows the winner and the final scores with monuments revealed.
+
+**Linux libraries.** Building needs the X11 and Wayland development
+libraries:
+
+```bash
+sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
+```
+
+and running needs a Vulkan driver (`mesa-vulkan-drivers` on Debian and
+Ubuntu). See [ADR 0006](docs/adr/0006-gpui-desktop-ui.md) for how the UI
+is built.
 
 ## Why build a game on a relational database?
 

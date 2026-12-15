@@ -1,0 +1,32 @@
+[package]
+name = "isles-gui"
+description = "Play Tuple Isles in a desktop window (gpui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# gpui 0.3 and its dependencies need a newer compiler than the rest of the
+# workspace (see docs/adr/0006-gpui-desktop-ui.md); CI's minimum-Rust job
+# checks the other crates with the workspace's rust-version.
+rust-version = "1.100"
+
+[[bin]]
+name = "tuple-isles-gui"
+path = "src/main.rs"
+
+[dependencies]
+isles.workspace = true
+isles-cli.workspace = true
+relvar.workspace = true
+anyhow.workspace = true
+gpui = "0.3.0"
+# Without the x11 and wayland features no window opens on Linux.
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

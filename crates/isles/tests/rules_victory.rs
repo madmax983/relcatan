@@ -146,3 +146,28 @@ fn ten_points_on_another_players_turn_wait_for_their_turn() {
     assert_eq!(won(&events), Some(P1));
     assert_eq!(game.winner().unwrap(), Some(P1));
 }
+
+#[test]
+fn winning_with_free_causeways_left_ends_the_game() {
+    // A surveyor's first free causeway takes the Grand Causeway and the
+    // tenth point: the second free causeway is forfeit, as the game is over.
+    let geo = Geo::new(SEED);
+    let mut room = Room::default();
+    let path = room.line(&geo, 5);
+    let mut s = Scenario::new(SEED, 2)
+        .outpost(path[0], P0)
+        .path(&geo, P0, &path[..5])
+        .phase(Phase::FreeCauseways);
+    s.free_causeways = 2;
+    s.charter_played = true;
+    for v in geo.spread(4, &room.used) {
+        s = s.citadel(v, P0);
+    }
+    let mut game = s.build();
+    let last = geo.edge(path[4], path[5]);
+    let events = ok(&mut game, P0, &Action::BuildCauseway(last));
+    assert_eq!(won(&events), Some(P0));
+    let state = game.turn_state().unwrap();
+    assert_eq!(state.phase, Phase::Over);
+    assert_eq!(state.free_causeways, 0);
+}

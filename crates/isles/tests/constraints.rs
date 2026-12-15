@@ -14,7 +14,10 @@ use relvar::{
     Assignment, Database, DatabaseError, InMemoryEngine, PersistentEngine, Relation, ScalarValue,
     Tuple,
 };
-use rules_support::{G, Geo, P0, P1, Scenario, first_legal, new_game, play_setup, snapshot};
+use rules_support::{
+    G, Geo, P0, P1, Scenario, b, first_legal, new_game, offer_line, offered_row, play_setup,
+    snapshot,
+};
 
 const SEED: u64 = 47;
 
@@ -685,6 +688,183 @@ fn phases_awards_and_terrains_are_known_names() {
     check_violation(&err);
 }
 
+// ---- trade offers -------------------------------------------------------------------
+
+/// Player 0 (main phase, 2 timber) has offered player 1 (2 grain) a timber
+/// for a grain.
+fn pending_offer() -> G {
+    Scenario::new(SEED, 3)
+        .hand(P0, b(&[(Resource::Timber, 2)]))
+        .hand(P1, b(&[(Resource::Grain, 2)]))
+        .offer(P1, b(&[(Resource::Timber, 1)]), b(&[(Resource::Grain, 1)]))
+        .build()
+}
+
+/// Player 0 to play in the main phase, no offer made.
+fn main_phase() -> G {
+    Scenario::new(SEED, 3).build()
+}
+
+fn offer_row(responder: i64) -> Tuple {
+    row(&[int("game_id", 1), int("responder", responder)]).unwrap()
+}
+
+#[test]
+fn a_pending_offer_needs_the_offer_phase() {
+    let err = rejects(main_phase(), |db| {
+        db.multiple_assign([
+            (n::OFFER, Assignment::Insert(one(n::OFFER, offer_row(1)))),
+            (
+                n::OFFER_LINE,
+                Assignment::Insert(
+                    relation(
+                        heading(n::OFFER_LINE),
+                        [
+                            offer_line("give", Resource::Timber, 1),
+                            offer_line("get", Resource::Grain, 1),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+            ),
+            (
+                n::OFFERED,
+                Assignment::Insert(one(n::OFFERED, offered_row(1, P1))),
+            ),
+        ])
+    });
+    assertion(&err, "offer_only_in_offer_phase");
+}
+
+#[test]
+fn the_offer_phase_waits_on_an_offer() {
+    let game = main_phase();
+    let turn = turn_row(&game);
+    let err = rejects(game, |db| {
+        replace_turn(db, turn, |t| {
+            set(t, "phase", ScalarValue::String("offer".into()));
+        })
+    });
+    assertion(&err, "offer_phase_has_an_offer");
+    // Nor may the offer be withdrawn while the phase waits on it.
+    let err = rejects(pending_offer(), |db| {
+        db.multiple_assign([
+            (
+                n::OFFER_LINE,
+                Assignment::Replace(relation(heading(n::OFFER_LINE), []).unwrap()),
+            ),
+            (
+                n::OFFER,
+                Assignment::Replace(relation(heading(n::OFFER), []).unwrap()),
+            ),
+        ])
+    });
+    assertion(&err, "offer_phase_has_an_offer");
+}
+
+#[test]
+fn offer_lines_need_an_offer() {
+    let err = rejects(main_phase(), |db| {
+        insert(db, n::OFFER_LINE, offer_line("give", Resource::Clay, 1))
+    });
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Constraint(ConstraintManagerError::ForeignKeyViolation(_))
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn an_offer_gives_and_asks_something() {
+    for (side, r, name) in [
+        ("give", Resource::Timber, "offer_gives_something"),
+        ("get", Resource::Grain, "offer_asks_something"),
+    ] {
+        let err = rejects(pending_offer(), |db| {
+            db.multiple_assign([(
+                n::OFFER_LINE,
+                Assignment::Delete(one(n::OFFER_LINE, offer_line(side, r, 1))),
+            )])
+        });
+        assertion(&err, name);
+    }
+}
+
+#[test]
+fn no_resource_is_on_both_sides_of_an_offer() {
+    let err = rejects(pending_offer(), |db| {
+        insert(db, n::OFFER_LINE, offer_line("get", Resource::Timber, 1))
+    });
+    assertion(&err, "offer_sides_disjoint");
+}
+
+/// Regression: a pending offer could give more than the proposer held, so
+/// the listed `AcceptTrade` failed and its error showed the proposer's hand.
+#[test]
+fn an_offer_gives_only_what_the_proposer_holds() {
+    let err = rejects(pending_offer(), |db| {
+        insert(db, n::OFFER_LINE, offer_line("give", Resource::Clay, 1))
+    });
+    assertion(&err, "offer_within_the_proposers_hand");
+    let built = Scenario::new(SEED, 2)
+        .hand(P0, b(&[(Resource::Timber, 1)]))
+        .hand(P1, b(&[(Resource::Grain, 1)]))
+        .offer(P1, b(&[(Resource::Timber, 3)]), b(&[(Resource::Grain, 1)]))
+        .try_build();
+    assert!(
+        built.is_err(),
+        "an offer beyond the proposer's hand was stored"
+    );
+}
+
+#[test]
+fn offer_sides_are_known_and_amounts_positive() {
+    for line in [
+        offer_line("maybe", Resource::Clay, 1),
+        offer_line("give", Resource::Clay, 0),
+        offer_line("get", Resource::Clay, -2),
+    ] {
+        let err = rejects(pending_offer(), |db| insert(db, n::OFFER_LINE, line));
+        check_violation(&err);
+    }
+}
+
+#[test]
+fn at_most_three_offers_a_turn() {
+    let err = rejects(main_phase(), |db| {
+        insert(db, n::OFFERED, offered_row(4, P1))
+    });
+    check_violation(&err);
+}
+
+#[test]
+fn offers_go_to_other_players() {
+    let err = rejects(main_phase(), |db| {
+        insert(db, n::OFFERED, offered_row(1, P0))
+    });
+    assertion(&err, "offered_to_other_players");
+}
+
+#[test]
+fn the_pending_offer_is_counted() {
+    let err = rejects(pending_offer(), |db| {
+        db.multiple_assign([(
+            n::OFFERED,
+            Assignment::Replace(relation(heading(n::OFFERED), []).unwrap()),
+        )])
+    });
+    assertion(&err, "offer_is_counted");
+}
+
+#[test]
+fn offers_are_counted_only_after_the_roll() {
+    // After setup the first turn waits for its roll.
+    let err = rejects(set_up(), |db| insert(db, n::OFFERED, offered_row(1, P1)));
+    assertion(&err, "offers_only_after_the_roll");
+}
+
 // ---- reopened saves ---------------------------------------------------------------------
 
 #[test]
@@ -800,4 +980,92 @@ fn a_half_created_save_is_refused_as_incomplete() {
         matches!(&err, isles::GameError::Corrupt(m) if m.contains("incomplete")),
         "{err:?}"
     );
+}
+
+/// The assertions that mention the relvars added with trade offers.
+const OFFER_ASSERTIONS: [&str; 9] = [
+    "offer_only_in_offer_phase",
+    "offer_phase_has_an_offer",
+    "offer_gives_something",
+    "offer_asks_something",
+    "offer_sides_disjoint",
+    "offer_within_the_proposers_hand",
+    "offered_to_other_players",
+    "offer_is_counted",
+    "offers_only_after_the_roll",
+];
+
+#[test]
+fn a_save_from_before_trade_offers_gets_the_offer_relvars() {
+    // An older save has neither the offer relvars nor their assertions, and
+    // its CHECK constraints do not know the offer phase.
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut game = Game::create(
+            PersistentEngine::open(dir.path()).unwrap(),
+            &rules_support::config(SEED, 2),
+        )
+        .unwrap();
+        while game.turn_state().unwrap().phase != isles::Phase::Main {
+            let p = game.awaiting().unwrap()[0];
+            let a = isles::bot::choose(&game, p).unwrap();
+            if matches!(a, isles::Action::OfferTrade { .. }) {
+                break;
+            }
+            game.apply(p, &a).unwrap();
+        }
+        let mut db = game.into_database();
+        for name in OFFER_ASSERTIONS {
+            assert!(db.remove_assertion(name).unwrap(), "{name}");
+        }
+        for name in [n::OFFER_LINE, n::OFFER, n::OFFERED] {
+            db.drop_relvar(name).unwrap();
+        }
+        assert_eq!(
+            db.declarative_assertions().len() + OFFER_ASSERTIONS.len(),
+            isles::schema::declarative_assertions().len()
+        );
+    }
+    let mut game = Game::resume(PersistentEngine::open(dir.path()).unwrap()).unwrap();
+    for name in [n::OFFER, n::OFFER_LINE, n::OFFERED] {
+        assert!(game.database().relvar_exists(name), "{name}");
+        assert_eq!(game.database().query(name).unwrap().cardinality(), 0);
+    }
+    let declared: Vec<String> = game
+        .database()
+        .declarative_assertions()
+        .iter()
+        .map(|a| a.name().to_string())
+        .collect();
+    for name in OFFER_ASSERTIONS {
+        assert!(declared.iter().any(|d| d == name), "{name}");
+    }
+    // The resumed game plays an offer through, phase and all.
+    let state = game.turn_state().unwrap();
+    assert_eq!(state.phase, isles::Phase::Main);
+    let p = state.current;
+    let hand = game.hand(p).unwrap();
+    let give = Resource::ALL.into_iter().find(|&r| hand[r] > 0).unwrap();
+    let get = Resource::ALL.into_iter().find(|&r| r != give).unwrap();
+    let other = isles::PlayerId(1 - p.0);
+    game.apply(
+        p,
+        &isles::Action::OfferTrade {
+            with: other,
+            give: isles::Bundle::of(give, 1),
+            get: isles::Bundle::of(get, 1),
+        },
+    )
+    .unwrap();
+    assert_eq!(game.turn_state().unwrap().phase, isles::Phase::Offer);
+    game.apply(other, &isles::Action::DeclineTrade).unwrap();
+    // And the new constraints are enforced on it.
+    let mut db = game.into_database();
+    let err = db
+        .multiple_assign([(
+            n::OFFERED,
+            Assignment::Insert(one(n::OFFERED, offered_row(4, other))),
+        )])
+        .unwrap_err();
+    check_violation(&err);
 }

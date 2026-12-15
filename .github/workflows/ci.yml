@@ -2,6 +2,11 @@ name: CI
 
 # fmt -> clippy -> test -> coverage, plus the Verus proofs of the kernel.
 # `cargo xtask ci` runs the first three locally; `cargo xtask verus` the proofs.
+#
+# The desktop UI (crates/isles-gui, gpui) links X11/Wayland libraries, so
+# every Linux job that builds the workspace installs them first. It also
+# needs Rust 1.100 (see docs/adr/0006-gpui-desktop-ui.md), so the MSRV job
+# checks every other crate against the workspace's rust-version.
 
 on:
   push:
@@ -33,6 +38,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Install the desktop UI's system libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -47,6 +54,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install the desktop UI's system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --release
       - name: Benchmarks compile
@@ -59,6 +69,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install the desktop UI's system libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps
         env:
@@ -72,7 +84,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets
+      # isles-gui declares its own rust-version (1.100): gpui 0.3 and its
+      # dependencies do not build on older compilers. The Clippy, Test, Docs
+      # and Coverage jobs build it on stable.
+      - run: cargo check --workspace --exclude isles-gui --all-targets
         env:
           RUSTFLAGS: ""
 
@@ -85,6 +100,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+      - name: Install the desktop UI's system libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
       - run: cargo llvm-cov --workspace --exclude xtask --lcov --output-path lcov.info --fail-under-lines 85

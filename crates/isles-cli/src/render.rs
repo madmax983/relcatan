@@ -278,8 +278,11 @@ fn sentence_starts(before: &str) -> bool {
 /// after it made to agree: returns the pronoun, the verb (or nothing) and
 /// the rest of `rest`.
 fn second_person(rest: &str, capital: bool) -> (String, &'static str, &str) {
-    const VERBS: [(&str, &str); 8] = [
+    const VERBS: [(&str, &str); 11] = [
         (" starts", " start"),
+        (" offers", " offer"),
+        (" accepts", " accept"),
+        (" declines", " decline"),
         (" collects", " collect"),
         (" discards", " discard"),
         (" wins", " win"),
@@ -1480,6 +1483,18 @@ mod tests {
             "You hasty you hold"
         );
         assert_eq!(you.name_players("player 0 wins!", Style::PLAIN), "You win!");
+        assert_eq!(
+            you.name_players("player 0 offers player 0 1 clay for 1 salt", Style::PLAIN),
+            "You offer you 1 clay for 1 salt"
+        );
+        assert_eq!(
+            you.name_players("player 0 accepts player 0's offer", Style::PLAIN),
+            "You accept your offer"
+        );
+        assert_eq!(
+            you.name_players("player 0 declines player 0's offer", Style::PLAIN),
+            "You decline your offer"
+        );
         assert_eq!(
             you.name_players("player 0 rolled 7", Style::PLAIN),
             "You rolled 7"

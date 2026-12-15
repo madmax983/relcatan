@@ -9,7 +9,8 @@ The design follows *The Third Manifesto*:
 - **No NULLs.** The dunes have no number token, so `TILE_TOKEN` simply has no
   tuple for them. A 3:1 harbor names no resource, so generic and specific
   harbors are two relvars. Until the dice are rolled `DICE` is empty; until
-  someone wins `WINNER` is empty.
+  someone wins `WINNER` is empty; unless a trade offer waits for an answer
+  `OFFER` and `OFFER_LINE` are empty.
 - **No duplicates, no order.** Relations are sets. The charter deck's order is
   data (`DECK.position`), not storage order, and every list shown to a player
   is sorted explicitly.
@@ -48,6 +49,11 @@ erDiagram
     PLAYER ||--o| WINNER : "won"
     PLAYER ||--|| GAME : "current"
     GAME ||--o| DICE : "rolled"
+    GAME ||--o| OFFER : "pending"
+    PLAYER ||--o| OFFER : "asked"
+    OFFER ||--|{ OFFER_LINE : "gives / gets"
+    RESOURCE ||--o{ OFFER_LINE : "of"
+    PLAYER ||--o{ OFFERED : "asked this turn"
 ```
 
 | Relvar | Heading | Key(s) | Holds |
@@ -79,16 +85,25 @@ erDiagram
 | `DISCARD_DUE` | player_id, amount | {player_id} | discards still owed after a 7 |
 | `WINNER` | player_id | {player_id} | the winner |
 | `LOG` | seq, turn, text | {seq} | the game log |
+| `OFFER` | game_id, responder | {game_id} | the trade offer awaiting an answer, and whom it is made to |
+| `OFFER_LINE` | game_id, side, resource, amount | {game_id, side, resource} | the pending offer's cards: `side` is `give` (the proposer gives) or `get` (the proposer asks for) |
+| `OFFERED` | offer_no, responder | {offer_no} | the offers the current player has made this turn, numbered 1 to 3 |
 
-Every reference in the diagram is a foreign key, checked by Relvar.
+Every reference in the diagram is a foreign key, checked by Relvar. The
+proposer of the pending offer is not stored: it is always `GAME.current`.
+`OFFER_LINE`'s foreign key to `OFFER` is the rule "offer lines exist only
+with an offer".
 
 ## Constraints
 
 **CHECK constraints** (per tuple): hand, bank and discard amounts are never
 negative; dice are 1 to 6; tokens are 2 to 12 and never 7; resources,
-terrains, awards, phases and building, seat and charter kinds are known
-names; the turn number, setup step and free causeways left are never
-negative.
+terrains, awards, phases (including `offer`) and building, seat and charter
+kinds are known names; the turn number, setup step and free causeways left
+are never negative; an offer line's side is `give` or `get` and its amount
+is positive (`known_offer_side`, `offer_amount_positive`); an offer number
+is 1 to 3 (`offers_per_turn`: with `OFFERED`'s key, at most three offers a
+turn).
 
 **Database assertions** (the Golden Rule, RM Prescription 23) are checked
 after every statement, on the state the statement would produce. A violated
@@ -112,17 +127,28 @@ assertion rolls the statement back.
 | `winner_only_when_over`, `over_has_a_winner` | declarative | `IS_EMPTY(WINNER JOIN (GAME WHERE phase <> over))`, `IS_EMPTY((GAME WHERE phase = over) NOT MATCHING WINNER)` |
 | `discards_only_in_discard_phase`, `discard_phase_has_discards` | declarative | likewise for `DISCARD_DUE` and the discard phase |
 | `free_causeways_only_in_their_phase` | declarative | `IS_EMPTY(GAME WHERE phase <> free causeways AND free_causeways <> 0)` |
+| `offer_only_in_offer_phase`, `offer_phase_has_an_offer` | declarative | `IS_EMPTY(OFFER JOIN (GAME WHERE phase <> offer))`, `IS_EMPTY((GAME WHERE phase = offer) NOT MATCHING OFFER)` |
+| `offer_gives_something`, `offer_asks_something` | declarative | `IS_EMPTY(OFFER NOT MATCHING (OFFER_LINE WHERE side = give){game_id})`, likewise for `get` |
+| `offer_sides_disjoint` | declarative | `IS_EMPTY((OFFER_LINE WHERE side = give){game_id, resource} JOIN (OFFER_LINE WHERE side = get){game_id, resource})` |
+| `offer_within_the_proposers_hand` | declarative | `IS_EMPTY(((OFFER_LINE WHERE side = give){game_id, resource, amount} RENAME {amount AS offered} JOIN GAME{game_id, current} JOIN (HAND RENAME {player_id AS current, amount AS held})) WHERE offered > held)` |
+| `offer_is_counted` | declarative | `IS_EMPTY(OFFER{responder} MINUS OFFERED{responder})` |
+| `offered_to_other_players` | declarative | `IS_EMPTY((OFFERED JOIN GAME) WHERE responder = current)` (with `offer_is_counted`, the pending offer is made to another player too) |
+| `offers_only_after_the_roll` | declarative | `IS_EMPTY(OFFERED JOIN (GAME WHERE NOT rolled))` (so ending the turn must clear them) |
 | `resources_conserved` | closure | bank plus all hands hold 19 of each resource |
 | `causeways_connected` | closure | every causeway reaches one of its owner's buildings along its owner's causeways |
 
 Declarative assertions are stored in Relvar's catalog and come back with a
 saved game. Closure assertions are Rust predicates; Relvar stores only their
 names and refuses every change to a reopened game until they are registered
-again. `Game::resume` calls `schema::reconcile`, which registers them, adds
-any assertion the save's catalog lacks (a save from an older version, or
-one interrupted while it was being created) and re-applies the CHECK
-constraints, so every save is held to the current schema. A save missing a
-relvar or its turn state is refused as incomplete.
+again. `Game::resume` calls `schema::reconcile`, which registers them,
+creates the relvars added with trade offers (`OFFER`, `OFFER_LINE`,
+`OFFERED`) if the save predates them, adds any assertion the save's catalog
+lacks (a save from an older version, or one interrupted while it was being
+created) and re-applies the CHECK constraints, so every save is held to the
+current schema. The new relvars start empty, which is exactly right for an
+older save: no offer can be pending and none has been made this turn
+(`GAME`'s heading is unchanged, so no migration of its tuple is needed). A
+save missing any other relvar, or its turn state, is refused as incomplete.
 
 ## Questions as queries
 
@@ -153,6 +179,14 @@ spots(p) := free INTERSECT ((CAUSEWAY WHERE player_id = p) JOIN EDGE_END){vertex
 The projection keeps `tile_id` and `vertex_id` on purpose: an outpost on two
 forests is owed two timber, and without them the two claims would be equal
 tuples and collapse into one.
+
+**What is the pending offer?**
+
+```text
+OFFER JOIN GAME{game_id, current}          -- responder, and the proposer
+(OFFER_LINE WHERE side = give){resource, amount}
+(OFFER_LINE WHERE side = get){resource, amount}
+```
 
 **Who has played the most wardens?**
 
