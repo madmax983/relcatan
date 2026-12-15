@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/isles", "crates/isles-cli", "xtask"]
+members = ["crates/isles", "crates/isles-cli", "crates/isles-gui", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,6 +20,7 @@ criterion = { version = "0.5", default-features = false, features = ["cargo_benc
 tempfile = "3"
 
 isles = { path = "crates/isles" }
+isles-cli = { path = "crates/isles-cli" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

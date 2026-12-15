@@ -411,7 +411,8 @@ Playing
                                counts repeat it: trade 8 clay for 2 salt at 4:1
   offer <player> <bundle> for <bundle>    e.g. offer Rook 1 clay 1 salt for 2 grain
                                (players by name or a unique prefix; with only
-                               one other player the name may be left out)
+                               one other player the name may be left out);
+                               they accept or decline; 3 offers a turn
   discard <bundle>             after a 7, e.g. discard 2 clay 1 salt
   storm <hex> [<name>]         move the storm and raid someone with a building there
   end (e)             end your turn

@@ -72,7 +72,65 @@ impl Score {
     }
 }
 
+/// A trade offer waiting for an answer: the `OFFER` and `OFFER_LINE`
+/// relvars, with the proposer read from `GAME` (always the current player).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    /// Who made the offer.
+    pub proposer: PlayerId,
+    /// Who must answer it.
+    pub responder: PlayerId,
+    /// What the proposer would give the responder.
+    pub give: Bundle,
+    /// What the proposer asks the responder for.
+    pub get: Bundle,
+}
+
 impl<E: StorageEngine> Game<E> {
+    /// The trade offer waiting for an answer, if any (only in the offer
+    /// phase).
+    ///
+    /// # Errors
+    ///
+    /// A database or algebra error, or [`GameError::Corrupt`] for a
+    /// malformed offer.
+    pub fn offer(&self) -> Result<Option<Offer>> {
+        let Some(t) = self.rel(n::OFFER)?.tuples().next().cloned() else {
+            return Ok(None);
+        };
+        let lines = self.rel(n::OFFER_LINE)?;
+        let side = |which: &'static str| -> Result<Bundle> {
+            let rows = lines
+                .restrict(move |t| crate::rel::text_of(t, "side") == Some(which))
+                .project(&["resource", "amount"])
+                .alg()?;
+            crate::schema::bundle_from(&rows)
+        };
+        Ok(Some(Offer {
+            proposer: self.turn_state()?.current,
+            responder: PlayerId(get_int(&t, "responder")?),
+            give: side(crate::schema::side::GIVE)?,
+            get: side(crate::schema::side::GET)?,
+        }))
+    }
+
+    /// The players the current player has made offers to this turn, in the
+    /// order the offers were made (a player asked twice appears twice).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub fn offers_made(&self) -> Result<Vec<PlayerId>> {
+        let mut made = self
+            .rel(n::OFFERED)?
+            .tuples()
+            .map(|t| Ok((get_int(t, "offer_no")?, PlayerId(get_int(t, "responder")?))))
+            .collect::<Result<Vec<_>>>()?;
+        // Relations are sets: order by the offer number.
+        made.sort_unstable();
+        Ok(made.into_iter().map(|(_, p)| p).collect())
+    }
+
     /// Corners with a building.
     fn occupied(&self) -> Result<Relation> {
         self.rel(n::BUILDING)?.project(&["vertex_id"]).alg()

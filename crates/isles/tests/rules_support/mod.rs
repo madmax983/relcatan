@@ -51,6 +51,33 @@ pub fn first_legal(game: &G) -> (PlayerId, Action) {
     (p, a)
 }
 
+/// A well-formed trade offer by `p`, chosen by `choice`: one card of a
+/// resource `p` holds for one card of another, to another player. `None`
+/// unless `p` is in their main phase with a card and an offer left this
+/// turn. (Offers are never listed by `legal_actions`; random play uses this
+/// to exercise them.)
+pub fn some_offer(game: &G, p: PlayerId, choice: u64) -> Option<Action> {
+    let s = game.turn_state().unwrap();
+    if s.phase != Phase::Main
+        || s.current != p
+        || game.offers_made().unwrap().len() >= isles::cost::OFFERS_PER_TURN as usize
+    {
+        return None;
+    }
+    let hand = game.hand(p).unwrap();
+    let held: Vec<Resource> = Resource::ALL.into_iter().filter(|&r| hand[r] > 0).collect();
+    let give = *held.get(choice as usize % held.len().max(1))?;
+    let others: Vec<Resource> = Resource::ALL.into_iter().filter(|&r| r != give).collect();
+    let get = others[(choice / 7) as usize % others.len()];
+    let seats = game.players().unwrap().len() as u64;
+    let with = PlayerId(((p.0 as u64 + 1 + (choice / 31) % (seats - 1)) % seats) as i64);
+    Some(Action::OfferTrade {
+        with,
+        give: Bundle::of(give, 1),
+        get: Bundle::of(get, 1),
+    })
+}
+
 /// Plays the whole setup with the first legal move each time.
 pub fn play_setup(game: &mut G) {
     while matches!(
@@ -442,6 +469,10 @@ pub struct Scenario {
     pub awards: Vec<(Award, PlayerId)>,
     pub discard_due: Vec<(PlayerId, u32)>,
     pub rng: Option<u64>,
+    /// A pending offer from the current player: `(responder, give, get)`.
+    pub offer: Option<(PlayerId, Bundle, Bundle)>,
+    /// Players already offered a trade this turn, in order.
+    pub offered: Vec<PlayerId>,
 }
 
 impl Scenario {
@@ -467,6 +498,8 @@ impl Scenario {
             awards: Vec::new(),
             discard_due: Vec::new(),
             rng: None,
+            offer: None,
+            offered: Vec::new(),
         }
     }
 
@@ -535,6 +568,22 @@ impl Scenario {
 
     pub fn award(mut self, a: Award, p: PlayerId) -> Self {
         self.awards.push((a, p));
+        self
+    }
+
+    /// The current player has offered `responder` `give` for `get`, and the
+    /// game waits for the answer (the offer is counted among the turn's).
+    pub fn offer(mut self, responder: PlayerId, give: Bundle, get: Bundle) -> Self {
+        self.offer = Some((responder, give, get));
+        self.offered.push(responder);
+        self.phase = Phase::Offer;
+        self.rolled = true;
+        self
+    }
+
+    /// The current player already made an offer to `p` this turn.
+    pub fn offered(mut self, p: PlayerId) -> Self {
+        self.offered.push(p);
         self
     }
 
@@ -731,6 +780,26 @@ impl Scenario {
                 .map(|&(p, k)| row(&[int("player_id", p.0), int("amount", i64::from(k))]).unwrap())
                 .collect(),
         ));
+        let mut offer_rows = Vec::new();
+        let mut line_rows = Vec::new();
+        if let Some((responder, give, get)) = self.offer {
+            offer_rows.push(row(&[int("game_id", 1), int("responder", responder.0)]).unwrap());
+            for (side, bundle) in [("give", give), ("get", get)] {
+                for (r, k) in bundle.iter() {
+                    line_rows.push(offer_line(side, r, i64::from(k)));
+                }
+            }
+        }
+        out.push(rel(n::OFFER, offer_rows));
+        out.push(rel(n::OFFER_LINE, line_rows));
+        out.push(rel(
+            n::OFFERED,
+            self.offered
+                .iter()
+                .enumerate()
+                .map(|(i, p)| offered_row(i as i64 + 1, *p))
+                .collect(),
+        ));
         // A turn that has rolled shows its dice (any roll but a seven will do).
         out.push(rel(
             n::DICE,
@@ -794,6 +863,22 @@ pub fn game_row(s: &isles::TurnState) -> Tuple {
         int("next_log", s.next_log),
     ])
     .unwrap()
+}
+
+/// An `OFFER_LINE` tuple of the pending offer.
+pub fn offer_line(side: &str, r: Resource, amount: i64) -> Tuple {
+    row(&[
+        int("game_id", 1),
+        text("side", side),
+        text("resource", r.name()),
+        int("amount", amount),
+    ])
+    .unwrap()
+}
+
+/// An `OFFERED` tuple: the `n`th offer of the turn went to `p`.
+pub fn offered_row(n: i64, p: PlayerId) -> Tuple {
+    row(&[int("offer_no", n), int("responder", p.0)]).unwrap()
 }
 
 /// The `DICE` tuple of a roll.

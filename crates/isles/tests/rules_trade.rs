@@ -1,11 +1,12 @@
-//! Trading: with the bank at 4:1, 3:1 and 2:1, and between players.
+//! Trading: with the bank at 4:1, 3:1 and 2:1, and between players by
+//! offers the other player accepts or declines.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod rules_support;
 
 use isles::{Action, Bundle, Event, GameError, Phase, PlayerId, Resource};
-use rules_support::{Geo, P0, P1, P2, Scenario, assert_conserved, b, ok, refused};
+use rules_support::{G, Geo, P0, P1, P2, Scenario, assert_conserved, b, ok, refused, snapshot};
 
 const SEED: u64 = 31;
 
@@ -122,34 +123,81 @@ fn bank_trades_wait_for_the_main_phase() {
     assert!(matches!(err, GameError::WrongPhase { .. }), "{err}");
 }
 
-// ---- between players -----------------------------------------------------------
+// ---- between players: offers -------------------------------------------------
 
-const fn swap(with: PlayerId, give: Bundle, get: Bundle) -> Action {
-    Action::PlayerTrade { with, give, get }
+const fn offer(with: PlayerId, give: Bundle, get: Bundle) -> Action {
+    Action::OfferTrade { with, give, get }
 }
 
-fn traders() -> isles::Game<relvar::InMemoryEngine> {
+/// Player 0 (to play, main phase) holds 2 timber and 1 clay; player 1 holds
+/// 3 grain; player 2 holds nothing.
+fn traders() -> G {
     Scenario::new(SEED, 3)
         .hand(P0, b(&[(Resource::Timber, 2), (Resource::Clay, 1)]))
         .hand(P1, b(&[(Resource::Grain, 3)]))
         .build()
 }
 
+const fn t(n: u32) -> Bundle {
+    Bundle::of(Resource::Timber, n)
+}
+
+const fn g(n: u32) -> Bundle {
+    Bundle::of(Resource::Grain, n)
+}
+
 #[test]
-fn players_swap_cards() {
+fn an_offer_waits_for_the_other_players_answer() {
     let mut game = traders();
-    let give = b(&[(Resource::Timber, 2)]);
-    let get = b(&[(Resource::Grain, 1)]);
-    let events = ok(&mut game, P0, &swap(P1, give, get));
+    let hands = (game.hand(P0).unwrap(), game.hand(P1).unwrap());
+    let events = ok(&mut game, P0, &offer(P1, t(2), g(1)));
+    assert_eq!(
+        events,
+        vec![Event::Offered {
+            proposer: P0,
+            responder: P1,
+            give: t(2),
+            get: g(1)
+        }]
+    );
+    assert_eq!(game.turn_state().unwrap().phase, Phase::Offer);
+    assert_eq!(game.awaiting().unwrap(), vec![P1]);
+    assert_eq!(
+        game.offer().unwrap(),
+        Some(isles::Offer {
+            proposer: P0,
+            responder: P1,
+            give: t(2),
+            get: g(1)
+        })
+    );
+    assert_eq!(game.offers_made().unwrap(), vec![P1]);
+    // Nothing changes hands until the answer.
+    assert_eq!((game.hand(P0).unwrap(), game.hand(P1).unwrap()), hands);
+    assert!(game.log(1).unwrap()[0].contains("offers player 1 2 timber for 1 grain"));
+}
+
+#[test]
+fn an_accepted_offer_swaps_the_cards() {
+    let mut game = traders();
+    ok(&mut game, P0, &offer(P1, t(2), g(1)));
+    let events = ok(&mut game, P1, &Action::AcceptTrade);
+    assert_eq!(
+        events[0],
+        Event::OfferAccepted {
+            proposer: P0,
+            responder: P1
+        }
+    );
     assert!(events.contains(&Event::Transferred {
         to: Some(P1),
         from: Some(P0),
-        bundle: give
+        bundle: t(2)
     }));
     assert!(events.contains(&Event::Transferred {
         to: Some(P0),
         from: Some(P1),
-        bundle: get
+        bundle: g(1)
     }));
     assert_eq!(
         game.hand(P0).unwrap(),
@@ -160,73 +208,207 @@ fn players_swap_cards() {
         b(&[(Resource::Timber, 2), (Resource::Grain, 2)])
     );
     assert_conserved(&game);
-    // Trades may repeat within the turn.
-    ok(
-        &mut game,
-        P0,
-        &swap(
-            P1,
-            Bundle::of(Resource::Clay, 1),
-            Bundle::of(Resource::Grain, 2),
-        ),
-    );
+    let state = game.turn_state().unwrap();
+    assert_eq!(state.phase, Phase::Main);
+    assert_eq!(state.current, P0);
+    assert_eq!(game.offer().unwrap(), None);
+    assert_eq!(game.awaiting().unwrap(), vec![P0]);
+    // The offer still counts towards the turn's three.
+    assert_eq!(game.offers_made().unwrap(), vec![P1]);
 }
 
 #[test]
-fn bad_player_trades_are_refused() {
+fn a_declined_offer_changes_no_cards() {
     let mut game = traders();
-    let t1 = Bundle::of(Resource::Timber, 1);
-    let g1 = Bundle::of(Resource::Grain, 1);
+    let hands = (game.hand(P0).unwrap(), game.hand(P1).unwrap());
+    ok(&mut game, P0, &offer(P1, t(1), g(2)));
+    let events = ok(&mut game, P1, &Action::DeclineTrade);
+    assert_eq!(
+        events,
+        vec![Event::OfferDeclined {
+            proposer: P0,
+            responder: P1
+        }]
+    );
+    assert_eq!((game.hand(P0).unwrap(), game.hand(P1).unwrap()), hands);
+    assert_eq!(game.turn_state().unwrap().phase, Phase::Main);
+    assert_eq!(game.offer().unwrap(), None);
+    assert!(game.log(1).unwrap()[0].contains("player 1 declines player 0's offer"));
+    // The proposer plays on: another offer, then the end of the turn.
+    ok(&mut game, P0, &offer(P1, t(1), g(1)));
+    ok(&mut game, P1, &Action::AcceptTrade);
+    ok(&mut game, P0, &Action::EndTurn);
+}
+
+#[test]
+fn bad_offers_are_refused() {
+    let mut game = traders();
     for (a, why) in [
-        (swap(P0, t1, g1), "with yourself"),
-        (swap(PlayerId(3), t1, g1), "with nobody"),
-        (swap(P1, Bundle::EMPTY, g1), "giving nothing"),
-        (swap(P1, t1, Bundle::EMPTY), "getting nothing"),
+        (offer(P0, t(1), g(1)), "with yourself"),
+        (offer(PlayerId(3), t(1), g(1)), "with nobody"),
+        (offer(P1, Bundle::EMPTY, g(1)), "giving nothing"),
+        (offer(P1, t(1), Bundle::EMPTY), "getting nothing"),
         (
-            swap(P1, b(&[(Resource::Timber, 1), (Resource::Grain, 1)]), g1),
+            offer(P1, b(&[(Resource::Timber, 1), (Resource::Grain, 1)]), g(1)),
             "grain both ways",
         ),
     ] {
         let err = refused(&mut game, P0, &a);
         assert!(matches!(err, GameError::IllegalMove(_)), "{why}: {err}");
     }
-    // The proposer or the partner lacks the cards.
-    let err = refused(
-        &mut game,
-        P0,
-        &swap(P1, Bundle::of(Resource::Timber, 3), g1),
+    let err = refused(&mut game, P0, &offer(P0, t(1), g(1)));
+    assert!(err.to_string().contains("yourself"), "{err}");
+    // The proposer must hold what they offer.
+    let err = refused(&mut game, P0, &offer(P1, t(3), g(1)));
+    assert!(
+        matches!(err, GameError::CannotAfford { need, .. } if need == t(3)),
+        "{err}"
     );
-    assert!(matches!(err, GameError::CannotAfford { .. }), "{err}");
-    let err = refused(&mut game, P0, &swap(P1, t1, Bundle::of(Resource::Grain, 4)));
-    assert!(matches!(err, GameError::CannotAfford { .. }), "{err}");
-    let err = refused(&mut game, P0, &swap(P2, t1, g1));
-    assert!(matches!(err, GameError::CannotAfford { .. }), "{err}");
 }
 
 #[test]
-fn player_trades_are_main_phase_moves_of_the_current_player() {
+fn an_offer_does_not_reveal_whether_the_responder_can_pay() {
+    // Player 2 holds nothing, and player 1 too little: both offers are made.
     let mut game = traders();
-    let t1 = Bundle::of(Resource::Timber, 1);
-    let g1 = Bundle::of(Resource::Grain, 1);
-    let err = refused(&mut game, P1, &swap(P0, g1, t1));
+    ok(&mut game, P0, &offer(P2, t(1), g(1)));
+    assert_eq!(
+        game.legal_actions(P2).unwrap(),
+        vec![Action::DeclineTrade],
+        "only the responder learns they cannot pay"
+    );
+    // Accepting what they cannot pay is refused, and changes nothing.
+    let err = refused(&mut game, P2, &Action::AcceptTrade);
+    assert!(matches!(err, GameError::CannotAfford { .. }), "{err}");
+    ok(&mut game, P2, &Action::DeclineTrade);
+    ok(&mut game, P0, &offer(P1, t(1), g(4)));
+    assert_eq!(game.legal_actions(P1).unwrap(), vec![Action::DeclineTrade]);
+}
+
+#[test]
+fn the_responder_may_accept_when_they_can_pay() {
+    let mut game = traders();
+    ok(&mut game, P0, &offer(P1, t(1), g(3)));
+    assert_eq!(
+        game.legal_actions(P1).unwrap(),
+        vec![Action::AcceptTrade, Action::DeclineTrade]
+    );
+    for p in [P0, P2] {
+        assert_eq!(game.legal_actions(p).unwrap(), [] as [Action; 0]);
+    }
+}
+
+#[test]
+fn only_the_responder_answers_and_only_with_an_answer() {
+    let mut game = traders();
+    ok(&mut game, P0, &offer(P1, t(1), g(1)));
+    // The proposer and the third player wait.
+    for (p, a) in [
+        (P0, Action::EndTurn),
+        (P0, Action::AcceptTrade),
+        (P0, offer(P1, t(1), g(1))),
+        (P2, Action::DeclineTrade),
+    ] {
+        let err = refused(&mut game, p, &a);
+        assert!(
+            matches!(err, GameError::NotYourMove(q) if q == p),
+            "{a:?}: {err}"
+        );
+    }
+    // The responder may only answer.
+    for a in [
+        Action::EndTurn,
+        Action::BuyCharter,
+        offer(P0, g(1), t(1)),
+        Action::BankTrade {
+            give: Resource::Grain,
+            get: Resource::Clay,
+        },
+    ] {
+        let err = refused(&mut game, P1, &a);
+        assert!(matches!(err, GameError::WrongPhase { .. }), "{a:?}: {err}");
+    }
+}
+
+#[test]
+fn answers_wait_for_an_offer() {
+    let mut game = traders();
+    for p in [P0, P1] {
+        for a in [Action::AcceptTrade, Action::DeclineTrade] {
+            let err = refused(&mut game, p, &a);
+            assert!(
+                matches!(
+                    err,
+                    GameError::WrongPhase { .. } | GameError::NotYourMove(_)
+                ),
+                "{a:?} by {p}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn offers_are_main_phase_moves_of_the_current_player() {
+    let mut game = traders();
+    let err = refused(&mut game, P1, &offer(P0, g(1), t(1)));
     assert!(matches!(err, GameError::NotYourMove(PlayerId(1))), "{err}");
-    let mut s = Scenario::new(SEED, 3)
+    let mut game = Scenario::new(SEED, 3)
         .hand(P0, b(&[(Resource::Timber, 2)]))
-        .hand(P1, b(&[(Resource::Grain, 3)]));
-    s = s.phase(Phase::Roll);
-    let mut game = s.build();
-    let err = refused(&mut game, P0, &swap(P1, t1, g1));
+        .hand(P1, b(&[(Resource::Grain, 3)]))
+        .phase(Phase::Roll)
+        .build();
+    let err = refused(&mut game, P0, &offer(P1, t(1), g(1)));
     assert!(matches!(err, GameError::WrongPhase { .. }), "{err}");
 }
 
 #[test]
-fn player_trades_are_never_listed() {
+fn three_offers_a_turn_at_most() {
+    let mut game = Scenario::new(SEED, 3)
+        .hand(P0, b(&[(Resource::Timber, 5)]))
+        .hand(P1, b(&[(Resource::Grain, 3)]))
+        .build();
+    // Even to the same player, with different terms.
+    for k in 1..=3 {
+        ok(&mut game, P0, &offer(P1, t(k), g(1)));
+        ok(&mut game, P1, &Action::DeclineTrade);
+    }
+    assert_eq!(game.offers_made().unwrap(), vec![P1, P1, P1]);
+    let err = refused(&mut game, P0, &offer(P2, t(1), g(1)));
+    assert!(
+        matches!(&err, GameError::IllegalMove(m) if m.contains("3 offers")),
+        "{err}"
+    );
+    // The next turn starts with a fresh allowance.
+    ok(&mut game, P0, &Action::EndTurn);
+    assert_eq!(game.offers_made().unwrap(), [] as [PlayerId; 0]);
+    let mut game = rules_support::set_state(game, |s| {
+        s.phase = Phase::Main;
+        s.rolled = true;
+    });
+    ok(&mut game, P1, &offer(P0, g(1), t(1)));
+    assert_eq!(game.offers_made().unwrap(), vec![P0]);
+}
+
+#[test]
+fn offers_are_never_listed() {
     let game = traders();
     assert!(
         !game
             .legal_actions(P0)
             .unwrap()
             .iter()
-            .any(|a| matches!(a, Action::PlayerTrade { .. }))
+            .any(|a| matches!(a, Action::OfferTrade { .. }))
     );
+}
+
+#[test]
+fn a_refused_answer_leaves_the_offer_pending() {
+    let mut game = Scenario::new(SEED, 2)
+        .hand(P0, t(1))
+        .offer(P1, t(1), g(1))
+        .build();
+    let before = snapshot(&game);
+    let err = refused(&mut game, P1, &Action::AcceptTrade);
+    assert!(matches!(err, GameError::CannotAfford { .. }), "{err}");
+    assert_eq!(snapshot(&game), before);
+    assert_eq!(game.awaiting().unwrap(), vec![P1]);
 }

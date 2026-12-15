@@ -70,9 +70,27 @@ collects one card for each producing hex it touches.
 4. **Build, trade and play charters** in any order:
    - **Bank trade:** 4 of one resource for 1 of another; 3:1 with a generic
      harbor; 2:1 with that resource's harbor.
-   - **Player trade:** offer any swap to another player; they accept or
-     refuse. A resource cannot be on both sides.
+   - **Player trade:** offer another player a swap of cards; they accept
+     or decline (see *Trading with players* below).
 5. **End your turn.**
+
+## Trading with players
+
+On your turn, after rolling, you may **offer** another player a trade: some
+of your cards for some of theirs, for example "1 clay and 1 salt for 2
+grain". Every offer is made openly, at the table.
+
+- Both sides must hold at least one card, and a resource cannot be on both
+  sides.
+- You must hold what you offer. Whether the other player can pay is not
+  checked when you offer: only they know their hand.
+- Play stops until the player you asked answers. They may **accept** (if
+  they hold what you asked for), and the cards change hands; or
+  **decline**, and nothing changes. Either way your turn goes on.
+- You may make at most **3 offers** on one turn (to the same player or to
+  different players, accepted or not). This keeps every game finite.
+
+Only the player whose turn it is may offer; other players may only answer.
 
 ## Charters
 

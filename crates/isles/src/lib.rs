@@ -45,4 +45,4 @@ pub use domain::{
 };
 pub use error::{GameError, Result};
 pub use game::{Config, Game, PlayerInfo, Seat, SeatKind, TurnState};
-pub use queries::Score;
+pub use queries::{Offer, Score};

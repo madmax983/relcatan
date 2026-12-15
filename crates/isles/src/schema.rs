@@ -8,8 +8,9 @@
 //! - **CHECK constraints**: counts are never negative, kinds are known names;
 //! - **database assertions** (TTM RM Prescription 23, the Golden Rule),
 //!   checked after every statement: the distance rule between outposts,
-//!   piece limits, exactly one storm, the charter deck partition, resource
-//!   conservation and causeway connectivity.
+//!   piece limits, exactly one storm, the charter deck partition, the shape
+//!   of a pending trade offer, resource conservation and causeway
+//!   connectivity.
 //!
 //! The engine checks every rule itself first, to report a helpful error;
 //! the database is the backstop that makes a bug in the engine fail loudly
@@ -122,6 +123,13 @@ pub mod names {
     pub const WINNER: &str = "WINNER";
     /// The game log.
     pub const LOG: &str = "LOG";
+    /// The pending trade offer and whom it is made to (empty unless the
+    /// phase is `offer`).
+    pub const OFFER: &str = "OFFER";
+    /// The pending offer's cards: what the proposer gives and what they get.
+    pub const OFFER_LINE: &str = "OFFER_LINE";
+    /// The offers the current player has made this turn, numbered.
+    pub const OFFERED: &str = "OFFERED";
 }
 
 use names as n;
@@ -358,7 +366,53 @@ const DEFS: &[Def] = &[
         alternate_keys: &[],
         foreign_keys: &[],
     },
+    Def {
+        name: n::OFFER,
+        attrs: &[("game_id", Int), ("responder", Int)],
+        key: &["game_id"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["game_id"], n::GAME, &["game_id"]),
+            (&["responder"], n::PLAYER, &["player_id"]),
+        ],
+    },
+    Def {
+        name: n::OFFER_LINE,
+        attrs: &[
+            ("game_id", Int),
+            ("side", Text),
+            ("resource", Text),
+            ("amount", Int),
+        ],
+        key: &["game_id", "side", "resource"],
+        alternate_keys: &[],
+        // Lines exist only with an offer: a foreign key says so.
+        foreign_keys: &[
+            (&["game_id"], n::OFFER, &["game_id"]),
+            (&["resource"], n::RESOURCE, &["resource"]),
+        ],
+    },
+    Def {
+        name: n::OFFERED,
+        attrs: &[("offer_no", Int), ("responder", Int)],
+        key: &["offer_no"],
+        alternate_keys: &[],
+        foreign_keys: &[(&["responder"], n::PLAYER, &["player_id"])],
+    },
 ];
+
+/// The relvars added with trade offers. A save written before them lacks
+/// them; [`reconcile`] creates them, empty, when it is resumed.
+const ADDED_WITH_TRADE_OFFERS: &[&str] = &[n::OFFER, n::OFFER_LINE, n::OFFERED];
+
+/// The two sides of an `OFFER_LINE`: what the proposer gives, and what the
+/// proposer gets.
+pub mod side {
+    /// Cards the proposer would give the responder.
+    pub const GIVE: &str = "give";
+    /// Cards the proposer asks the responder for.
+    pub const GET: &str = "get";
+}
 
 fn def(name: &str) -> Option<&'static Def> {
     DEFS.iter().find(|d| d.name == name)
@@ -381,6 +435,16 @@ pub fn relvar_names() -> Vec<&'static str> {
     DEFS.iter().map(|d| d.name).collect()
 }
 
+/// The relvars every save holds: all of them except those added after the
+/// first version, which [`reconcile`] creates in an older save.
+#[must_use]
+pub fn required_relvar_names() -> Vec<&'static str> {
+    DEFS.iter()
+        .map(|d| d.name)
+        .filter(|name| !ADDED_WITH_TRADE_OFFERS.contains(name))
+        .collect()
+}
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
@@ -392,6 +456,18 @@ fn ge_zero(name: &str, attr: &str) -> CheckConstraint {
         ConstraintExpression::Cmp {
             left: attr.to_string(),
             op: CmpOp::Ge,
+            right: ValueOrRef::Value(ScalarValue::Int(0)),
+        },
+    )
+}
+
+fn gt_zero(name: &str, attr: &str) -> CheckConstraint {
+    CheckConstraint::new(
+        name,
+        format!("{attr} is positive"),
+        ConstraintExpression::Cmp {
+            left: attr.to_string(),
+            op: CmpOp::Gt,
             right: ValueOrRef::Value(ScalarValue::Int(0)),
         },
     )
@@ -505,6 +581,21 @@ fn checks() -> Vec<(&'static str, CheckConstraints)> {
                 .with_constraint(ge_zero("setup_step_non_negative", "setup_step"))
                 .with_constraint(ge_zero("free_causeways_non_negative", "free_causeways")),
         ),
+        (
+            n::OFFER_LINE,
+            CheckConstraints::new()
+                .with_constraint(one_of("known_offer_side", "side", &[side::GIVE, side::GET]))
+                .with_constraint(gt_zero("offer_amount_positive", "amount")),
+        ),
+        (
+            n::OFFERED,
+            CheckConstraints::new().with_constraint(between(
+                "offers_per_turn",
+                "offer_no",
+                1,
+                i64::from(cost::OFFERS_PER_TURN),
+            )),
+        ),
     ]
 }
 
@@ -514,7 +605,17 @@ fn checks() -> Vec<(&'static str, CheckConstraints)> {
 ///
 /// Any error Relvar reports (for example, a relvar of the same name exists).
 pub fn create<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
-    for d in DEFS {
+    create_relvars(db, &DEFS.iter().collect::<Vec<_>>())?;
+    for (relvar, constraints) in checks() {
+        db.set_check_constraints(relvar, constraints)?;
+    }
+    Ok(())
+}
+
+/// Creates the relvars `defs` with their keys, then their foreign keys
+/// (once every target exists).
+fn create_relvars<E: StorageEngine>(db: &mut Database<E>, defs: &[&Def]) -> Result<()> {
+    for d in defs {
         db.create_relvar(d.name, heading(d.name))?;
         let mut keys =
             KeyConstraints::new().with_primary_key(PrimaryKey::new(strings(d.key)).alg()?);
@@ -523,7 +624,7 @@ pub fn create<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
         }
         db.set_key_constraints(d.name, keys)?;
     }
-    for d in DEFS.iter().filter(|d| !d.foreign_keys.is_empty()) {
+    for d in defs.iter().filter(|d| !d.foreign_keys.is_empty()) {
         let mut fks = ForeignKeyConstraints::new();
         for (from, target, to) in d.foreign_keys {
             fks = fks.with_foreign_key(
@@ -531,9 +632,6 @@ pub fn create<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
             );
         }
         db.set_foreign_key_constraints(d.name, fks)?;
-    }
-    for (relvar, constraints) in checks() {
-        db.set_check_constraints(relvar, constraints)?;
     }
     Ok(())
 }
@@ -653,6 +751,124 @@ fn turn_state_assertions() -> Vec<DeclarativeAssertion> {
     ]
 }
 
+/// `OFFER_LINE` restricted to one side, projected on `{game_id, resource}`.
+fn offer_side(which: &str) -> Query {
+    Query::scan(n::OFFER_LINE)
+        .restrict(attr_is(
+            "side",
+            CmpOp::Eq,
+            ScalarValue::String(which.to_string()),
+        ))
+        .project(vec!["game_id", "resource"])
+}
+
+/// `OFFERED` joined with `GAME`, restricted to offers made to the current
+/// player.
+fn offered_to_current() -> Query {
+    Query::scan(n::OFFERED)
+        .join(Query::scan(n::GAME))
+        .restrict(ConstraintExpression::Cmp {
+            left: "responder".to_string(),
+            op: CmpOp::Eq,
+            right: ValueOrRef::Attribute("current".to_string()),
+        })
+}
+
+/// The `give` lines of the pending offer that ask for more of a resource
+/// than the proposer (the current player) holds.
+fn offer_beyond_the_proposers_hand() -> Query {
+    Query::scan(n::OFFER_LINE)
+        .restrict(attr_is(
+            "side",
+            CmpOp::Eq,
+            ScalarValue::String(side::GIVE.to_string()),
+        ))
+        .project(vec!["game_id", "resource", "amount"])
+        .rename(vec![("amount", "offered")])
+        .join(Query::scan(n::GAME).project(vec!["game_id", "current"]))
+        .join(Query::scan(n::HAND).rename(vec![("player_id", "current"), ("amount", "held")]))
+        .restrict(ConstraintExpression::Cmp {
+            left: "offered".to_string(),
+            op: CmpOp::Gt,
+            right: ValueOrRef::Attribute("held".to_string()),
+        })
+}
+
+/// The assertions on trade offers: an offer is pending exactly in the
+/// offer phase, has cards on both sides and no resource on both, gives no
+/// more than the proposer holds, and is counted among the turn's offers,
+/// which go to other players than the current one (so the pending offer
+/// does too) and exist only once the turn has rolled (so ending the turn
+/// clears them).
+fn offer_assertions() -> Vec<DeclarativeAssertion> {
+    let side_present = |name: &str, which: &str, text: &str| {
+        DeclarativeAssertion::new(
+            name,
+            text,
+            AssertionCondition::IsEmpty(
+                Query::scan(n::OFFER).not_matching(offer_side(which).project(vec!["game_id"])),
+            ),
+        )
+    };
+    vec![
+        DeclarativeAssertion::new(
+            "offer_only_in_offer_phase",
+            "A trade offer is pending only in the offer phase",
+            AssertionCondition::IsEmpty(
+                Query::scan(n::OFFER).join(game_in(CmpOp::Ne, Phase::Offer)),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "offer_phase_has_an_offer",
+            "The offer phase waits on a pending offer",
+            AssertionCondition::IsEmpty(
+                game_in(CmpOp::Eq, Phase::Offer).not_matching(Query::scan(n::OFFER)),
+            ),
+        ),
+        side_present(
+            "offer_gives_something",
+            side::GIVE,
+            "A trade offer gives something",
+        ),
+        side_present(
+            "offer_asks_something",
+            side::GET,
+            "A trade offer asks for something",
+        ),
+        DeclarativeAssertion::new(
+            "offer_sides_disjoint",
+            "No resource is on both sides of a trade offer",
+            AssertionCondition::IsEmpty(offer_side(side::GIVE).join(offer_side(side::GET))),
+        ),
+        DeclarativeAssertion::new(
+            "offer_within_the_proposers_hand",
+            "The proposer holds every card a pending offer gives",
+            AssertionCondition::IsEmpty(offer_beyond_the_proposers_hand()),
+        ),
+        DeclarativeAssertion::new(
+            "offered_to_other_players",
+            "The current player's offers went to other players",
+            AssertionCondition::IsEmpty(offered_to_current()),
+        ),
+        DeclarativeAssertion::new(
+            "offer_is_counted",
+            "The pending offer is one of the turn's counted offers",
+            AssertionCondition::IsEmpty(
+                Query::scan(n::OFFER)
+                    .project(vec!["responder"])
+                    .minus(Query::scan(n::OFFERED).project(vec!["responder"])),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            "offers_only_after_the_roll",
+            "Offers are counted only in a turn that has rolled",
+            AssertionCondition::IsEmpty(
+                Query::scan(n::OFFERED).join(Query::scan(n::GAME).restrict(rolled_is(false))),
+            ),
+        ),
+    ]
+}
+
 fn card_ids(relvar: &str) -> Query {
     Query::scan(relvar).project(vec!["card_id"])
 }
@@ -765,6 +981,7 @@ pub fn declarative_assertions() -> Vec<DeclarativeAssertion> {
     ]
     .into_iter()
     .chain(turn_state_assertions())
+    .chain(offer_assertions())
     .collect()
 }
 
@@ -886,9 +1103,13 @@ pub fn install_assertions<E: StorageEngine>(db: &mut Database<E>) -> Result<()> 
 /// Brings a reopened save's constraints up to this version's schema.
 ///
 /// Registers the closure assertions the save names (Relvar stores only
-/// their names), adds every assertion the save's catalog lacks (a save
-/// written by an older version, or one interrupted while it was created),
-/// and re-applies the CHECK constraints.
+/// their names), creates the relvars added since the save was written
+/// (empty: a save from before trade offers has no offer pending and has
+/// made none this turn), adds every assertion the save's catalog lacks (a
+/// save written by an older version, or one interrupted while it was
+/// created), and re-applies the CHECK constraints.
+///
+/// Every relvar of [`required_relvar_names`] must exist already.
 ///
 /// # Errors
 ///
@@ -902,6 +1123,11 @@ pub fn reconcile<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
             db.add_assertion(a)?;
         }
     }
+    let missing: Vec<&Def> = DEFS
+        .iter()
+        .filter(|d| ADDED_WITH_TRADE_OFFERS.contains(&d.name) && !db.relvar_exists(d.name))
+        .collect();
+    create_relvars(db, &missing)?;
     for (relvar, constraints) in checks() {
         db.set_check_constraints(relvar, constraints)?;
     }
@@ -962,6 +1188,16 @@ mod tests {
         let mut db = Database::new(InMemoryEngine::new());
         create(&mut db).unwrap();
         assert_eq!(db.list_relvars().len(), DEFS.len());
+    }
+
+    #[test]
+    fn relvars_added_later_are_the_only_optional_ones() {
+        let required = required_relvar_names();
+        assert_eq!(required.len() + ADDED_WITH_TRADE_OFFERS.len(), DEFS.len());
+        for name in ADDED_WITH_TRADE_OFFERS {
+            assert!(!required.contains(name), "{name}");
+            assert!(def(name).is_some(), "{name}");
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
-//! Properties of random games: every listed move applies, cards are
-//! conserved, nobody gets stuck, building never costs the builder points,
-//! the same seed and choices replay the same game, and any move at all is
-//! either applied or refused without a trace.
+//! Properties of random games: every listed move (and every well-formed
+//! trade offer) applies, cards are conserved, nobody gets stuck, building
+//! never costs the builder points, the same seed and choices replay the
+//! same game, and any move at all is either applied or refused without a
+//! trace.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -9,7 +10,7 @@ mod rules_support;
 
 use isles::{Action, Bundle, EdgeId, PlayerId, Resource, TileId, VertexId};
 use proptest::prelude::*;
-use rules_support::{G, assert_conserved, new_game, points, snapshot};
+use rules_support::{G, assert_conserved, new_game, points, snapshot, some_offer};
 
 /// Case count: `default`, or `ISLES_PROPTEST_CASES` for a deeper search
 /// (for example `ISLES_PROPTEST_CASES=500 cargo test --release --test properties`).
@@ -22,12 +23,18 @@ fn cases(default: u32) -> ProptestConfig {
 }
 
 /// Picks a legal move for the first awaiting player from `choice`,
-/// preferring anything but ending the turn three times in four.
+/// preferring anything but ending the turn three times in four, and now and
+/// then a trade offer (which the answer then accepts or declines, as listed).
 fn pick(game: &G, choice: u32) -> Option<(PlayerId, Action)> {
     let awaiting = game.awaiting().unwrap();
     let &p = awaiting.first()?;
     let actions = game.legal_actions(p).unwrap();
     assert!(!actions.is_empty(), "player {p} is stuck");
+    if (choice >> 8).is_multiple_of(8)
+        && let Some(offer) = some_offer(game, p, u64::from(choice >> 11))
+    {
+        return Some((p, offer));
+    }
     let busy: Vec<&Action> = actions.iter().filter(|a| **a != Action::EndTurn).collect();
     let a = if !busy.is_empty() && !(choice >> 16).is_multiple_of(4) {
         busy[choice as usize % busy.len()].clone()
@@ -133,11 +140,13 @@ fn any_action() -> impl Strategy<Value = Action> {
             victim: v.map(PlayerId),
         }),
         (resource(), resource()).prop_map(|(give, get)| Action::BankTrade { give, get }),
-        ((0i64..5), bundle(), bundle()).prop_map(|(w, give, get)| Action::PlayerTrade {
+        ((0i64..5), bundle(), bundle()).prop_map(|(w, give, get)| Action::OfferTrade {
             with: PlayerId(w),
             give,
             get,
         }),
+        Just(Action::AcceptTrade),
+        Just(Action::DeclineTrade),
         Just(Action::EndTurn),
     ]
 }

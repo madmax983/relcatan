@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use isles::rng::Rng;
-use isles::{Config, Game, Seat};
+use isles::{Action, Config, Game, Phase, Seat, bot};
 use relvar::PersistentEngine;
 
 fn step<E: relvar::StorageEngine>(game: &mut Game<E>, rng: &mut Rng) {
@@ -51,4 +51,49 @@ fn resumed_game_matches_an_uninterrupted_one() {
 fn resume_refuses_an_empty_store() {
     let dir = tempfile::tempdir().unwrap();
     assert!(Game::resume(PersistentEngine::open(dir.path()).unwrap()).is_err());
+}
+
+#[test]
+fn a_save_with_an_offer_pending_resumes_into_the_offer() {
+    let config = Config {
+        seed: 9,
+        seats: (0..3).map(|i| Seat::bot(format!("bot {i}"))).collect(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (offer, made, log) = {
+        let mut game = Game::create(PersistentEngine::open(dir.path()).unwrap(), &config).unwrap();
+        // Bots play until one of them makes an offer its responder can pay.
+        while game.turn_state().unwrap().phase != Phase::Offer
+            || !game
+                .legal_actions(game.awaiting().unwrap()[0])
+                .unwrap()
+                .contains(&Action::AcceptTrade)
+        {
+            assert!(game.winner().unwrap().is_none(), "no bot made an offer");
+            let p = game.awaiting().unwrap()[0];
+            let a = bot::choose(&game, p).unwrap();
+            game.apply(p, &a).unwrap();
+        }
+        (
+            game.offer().unwrap().unwrap(),
+            game.offers_made().unwrap(),
+            game.log(1000).unwrap(),
+        )
+    };
+    let mut game = Game::resume(PersistentEngine::open(dir.path()).unwrap()).unwrap();
+    assert_eq!(game.turn_state().unwrap().phase, Phase::Offer);
+    assert_eq!(game.offer().unwrap(), Some(offer));
+    assert_eq!(game.offers_made().unwrap(), made);
+    assert_eq!(game.awaiting().unwrap(), vec![offer.responder]);
+    assert_eq!(game.log(1000).unwrap(), log);
+    // The responder answers in the resumed game.
+    let before = game.hand(offer.proposer).unwrap();
+    game.apply(offer.responder, &Action::AcceptTrade).unwrap();
+    let after = game.hand(offer.proposer).unwrap();
+    assert_eq!(
+        after.checked_add(&offer.give),
+        before.checked_add(&offer.get)
+    );
+    assert_eq!(game.turn_state().unwrap().phase, Phase::Main);
+    assert_eq!(game.offer().unwrap(), None);
 }

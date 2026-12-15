@@ -447,6 +447,9 @@ pub mod cost {
     /// Fewest wardens that can earn the Wardens' Banner.
     pub const WARDENS_BANNER_MIN: u32 = 3;
 
+    /// Trade offers each player may make on one turn (keeps games finite).
+    pub const OFFERS_PER_TURN: u32 = 3;
+
     // The slot order of the cost bundles above is `Resource::ALL`'s.
     const _: () = assert!(Resource::Timber.index() == 0 && Resource::Copper.index() == 4);
 }
@@ -461,7 +464,7 @@ mod tests {
         assert_eq!(Resource::parse("COPPER"), Some(Resource::Copper));
         assert_eq!(Resource::parse("g"), Some(Resource::Grain));
         assert_eq!(Resource::parse(""), None);
-        assert_eq!(Resource::parse("wool"), None);
+        assert_eq!(Resource::parse("pebble"), None);
     }
 
     #[test]

@@ -33,11 +33,13 @@ fn every_kind() -> Vec<Action> {
             give: Resource::Timber,
             get: Resource::Clay,
         },
-        Action::PlayerTrade {
+        Action::OfferTrade {
             with: P1,
             give: Bundle::of(Resource::Timber, 1),
             get: Bundle::of(Resource::Clay, 1),
         },
+        Action::AcceptTrade,
+        Action::DeclineTrade,
         Action::EndTurn,
     ]
 }
@@ -60,8 +62,13 @@ const fn accepts(phase: Phase, a: &Action) -> bool {
         Phase::MoveStorm => matches!(a, Action::MoveStorm { .. }),
         Phase::Main => !matches!(
             a,
-            Action::Roll | Action::Discard(_) | Action::MoveStorm { .. }
+            Action::Roll
+                | Action::Discard(_)
+                | Action::MoveStorm { .. }
+                | Action::AcceptTrade
+                | Action::DeclineTrade
         ),
+        Phase::Offer => matches!(a, Action::AcceptTrade | Action::DeclineTrade),
         Phase::Over => false,
     }
 }
@@ -165,6 +172,48 @@ fn other_players_may_not_move() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn during_an_offer_only_its_responder_answers() {
+    let mut game = Scenario::new(SEED, 3)
+        .hand(P0, plenty(3))
+        .hand(P1, plenty(3))
+        .offer(
+            P1,
+            Bundle::of(Resource::Timber, 1),
+            Bundle::of(Resource::Clay, 1),
+        )
+        .build();
+    assert_eq!(game.awaiting().unwrap(), vec![P1]);
+    for a in every_kind() {
+        for p in [P0, P2, PlayerId(9)] {
+            let err = refused(&mut game, p, &a);
+            assert!(
+                matches!(err, GameError::NotYourMove(q) if q == p),
+                "{p} {a:?}: {err}"
+            );
+        }
+        if !accepts(Phase::Offer, &a) {
+            let err = refused(&mut game, P1, &a);
+            assert!(matches!(err, GameError::WrongPhase { .. }), "{a:?}: {err}");
+        }
+    }
+    let listed = game.legal_actions(P1).unwrap();
+    assert_eq!(listed, vec![Action::AcceptTrade, Action::DeclineTrade]);
+    for a in listed {
+        let mut copy = Scenario::new(SEED, 3)
+            .hand(P0, plenty(3))
+            .hand(P1, plenty(3))
+            .offer(
+                P1,
+                Bundle::of(Resource::Timber, 1),
+                Bundle::of(Resource::Clay, 1),
+            )
+            .build();
+        ok(&mut copy, P1, &a);
+        assert_eq!(copy.turn_state().unwrap().phase, Phase::Main);
     }
 }
 

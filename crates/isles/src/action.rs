@@ -23,13 +23,16 @@ pub enum Phase {
     Main,
     /// A surveyor was played: place free causeways.
     FreeCauseways,
+    /// The current player has offered a trade: the other player accepts or
+    /// declines it (see `OFFER` in `docs/schema.md`).
+    Offer,
     /// Someone has won.
     Over,
 }
 
 impl Phase {
     /// Every phase.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::SetupOutpost,
         Self::SetupCauseway,
         Self::Roll,
@@ -37,6 +40,7 @@ impl Phase {
         Self::MoveStorm,
         Self::Main,
         Self::FreeCauseways,
+        Self::Offer,
         Self::Over,
     ];
 
@@ -51,6 +55,7 @@ impl Phase {
             Self::MoveStorm => "move storm",
             Self::Main => "main",
             Self::FreeCauseways => "free causeways",
+            Self::Offer => "offer",
             Self::Over => "over",
         }
     }
@@ -106,16 +111,27 @@ pub enum Action {
         /// What you receive (one).
         get: Resource,
     },
-    /// Swap cards with another player. The engine only checks that both
-    /// sides can pay: whoever drives the game asks the other player first.
-    PlayerTrade {
-        /// The other player.
+    /// Offer another player a trade (current player, main phase). The game
+    /// moves to [`Phase::Offer`] and waits for `with` to answer with
+    /// [`Action::AcceptTrade`] or [`Action::DeclineTrade`]. At most
+    /// [`crate::cost::OFFERS_PER_TURN`] offers may be made each turn.
+    ///
+    /// The variety of offers is unbounded, so [`crate::Game::legal_actions`]
+    /// never lists this move; it is always worth trying in the main phase.
+    OfferTrade {
+        /// The player asked.
         with: PlayerId,
-        /// What you give them.
+        /// What you would give them.
         give: Bundle,
-        /// What they give you.
+        /// What they would give you.
         get: Bundle,
     },
+    /// Accept the pending offer (the player it was made to): both sides
+    /// change hands and play returns to the main phase.
+    AcceptTrade,
+    /// Decline the pending offer (the player it was made to): nothing
+    /// changes hands and play returns to the main phase.
+    DeclineTrade,
     /// Pass play to the next seat.
     EndTurn,
 }
@@ -138,9 +154,11 @@ impl fmt::Display for Action {
                 None => write!(f, "move the storm to hex {tile}"),
             },
             Self::BankTrade { give, get } => write!(f, "trade {give} for {get} with the bank"),
-            Self::PlayerTrade { with, give, get } => {
-                write!(f, "give player {with} {give} for {get}")
+            Self::OfferTrade { with, give, get } => {
+                write!(f, "offer player {with} {give} for {get}")
             }
+            Self::AcceptTrade => f.write_str("accept the offer"),
+            Self::DeclineTrade => f.write_str("decline the offer"),
             Self::EndTurn => f.write_str("end the turn"),
         }
     }
@@ -224,6 +242,32 @@ pub enum Event {
         /// What.
         bundle: Bundle,
     },
+    /// A trade was offered (public, as at a real table).
+    Offered {
+        /// Who offers.
+        proposer: PlayerId,
+        /// Who is asked.
+        responder: PlayerId,
+        /// What the proposer would give.
+        give: Bundle,
+        /// What the proposer asks for.
+        get: Bundle,
+    },
+    /// The pending offer was accepted (the cards follow as
+    /// [`Event::Transferred`]).
+    OfferAccepted {
+        /// Who made the offer.
+        proposer: PlayerId,
+        /// Who accepted it.
+        responder: PlayerId,
+    },
+    /// The pending offer was declined.
+    OfferDeclined {
+        /// Who made the offer.
+        proposer: PlayerId,
+        /// Who declined it.
+        responder: PlayerId,
+    },
     /// An award changed hands.
     AwardChanged {
         /// Which.
@@ -294,6 +338,23 @@ impl fmt::Display for Event {
             Self::Transferred { to, from, bundle } => {
                 write!(f, "{} gave {} {bundle}", who(*from), who(*to))
             }
+            Self::Offered {
+                proposer,
+                responder,
+                give,
+                get,
+            } => write!(
+                f,
+                "player {proposer} offers player {responder} {give} for {get}"
+            ),
+            Self::OfferAccepted {
+                proposer,
+                responder,
+            } => write!(f, "player {responder} accepts player {proposer}'s offer"),
+            Self::OfferDeclined {
+                proposer,
+                responder,
+            } => write!(f, "player {responder} declines player {proposer}'s offer"),
             Self::AwardChanged { award, holder } => match holder {
                 Some(p) => write!(f, "player {p} now holds the {award}"),
                 None => write!(f, "nobody holds the {award}"),
@@ -342,11 +403,13 @@ mod tests {
                 give: Resource::Clay,
                 get: Resource::Copper,
             },
-            Action::PlayerTrade {
+            Action::OfferTrade {
                 with: PlayerId(1),
                 give: Bundle::of(Resource::Clay, 1),
                 get: Bundle::of(Resource::Grain, 1),
             },
+            Action::AcceptTrade,
+            Action::DeclineTrade,
             Action::EndTurn,
         ];
         for a in actions {
@@ -408,6 +471,20 @@ mod tests {
                 award: Award::WardensBanner,
                 holder: Some(p),
             },
+            Event::Offered {
+                proposer: p,
+                responder: PlayerId(1),
+                give: Bundle::of(Resource::Clay, 1),
+                get: Bundle::of(Resource::Grain, 2),
+            },
+            Event::OfferAccepted {
+                proposer: p,
+                responder: PlayerId(1),
+            },
+            Event::OfferDeclined {
+                proposer: p,
+                responder: PlayerId(1),
+            },
             Event::TurnBegan { player: p, turn: 3 },
             Event::Won(p),
         ];
@@ -427,5 +504,37 @@ mod tests {
         for e in events {
             assert_ne!(e.to_string(), "");
         }
+    }
+
+    #[test]
+    fn offers_read_as_at_a_table() {
+        let (p, q) = (PlayerId(0), PlayerId(1));
+        assert_eq!(
+            Event::Offered {
+                proposer: p,
+                responder: q,
+                give: Bundle::of(Resource::Clay, 1),
+                get: Bundle::of(Resource::Grain, 2),
+            }
+            .to_string(),
+            "player 0 offers player 1 1 clay for 2 grain"
+        );
+        assert_eq!(
+            Event::OfferAccepted {
+                proposer: p,
+                responder: q
+            }
+            .to_string(),
+            "player 1 accepts player 0's offer"
+        );
+        assert_eq!(
+            Event::OfferDeclined {
+                proposer: p,
+                responder: q
+            }
+            .to_string(),
+            "player 1 declines player 0's offer"
+        );
+        assert_eq!(Phase::parse("offer"), Some(Phase::Offer));
     }
 }

@@ -147,7 +147,7 @@ fn looking_around_in_the_main_phase() {
     assert!(text.contains("Terrain → resource"));
     assert!(text.contains("2 grain, 3 copper"));
     assert!(text.contains("Looking around"));
-    assert!(text.contains("The game is 27 relvars"));
+    assert!(text.contains("The game is 30 relvars"));
     assert!(text.contains("BUILDING (6 tuples, degree 3)"));
     assert!(text.contains("no relvar called NOTHING"));
     // Only Ada's hand is shown, and the generator state is projected away.
@@ -257,12 +257,17 @@ fn offers_to_a_bot_follow_its_answer() {
         "offer rook 1 {give} for 1 {get}\noffer Ada 1 {give} for 1 {get}\noffer Zed 1 {give} for 1 {get}\noffer Rook 30 {give} for 1 {get}\nq\n"
     );
     let (_, game, text) = run(game, &script);
+    assert!(
+        text.contains(&format!("Ada offers Rook 1 {give} for 1 {get}")),
+        "{text}"
+    );
     assert!(text.contains("you cannot trade with yourself"), "{text}");
     assert!(text.contains("there is no player \"zed\""));
     assert!(text.contains("you cannot give"));
+    assert_eq!(game.offers_made().unwrap(), vec![PlayerId(1)]);
     let (ada1, rook1) = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
     if expected {
-        assert!(text.contains("Rook accepts."));
+        assert!(text.contains("Rook accepts Ada's offer"), "{text}");
         assert_eq!(ada1.total(), ada0.total());
         assert_eq!(rook1.total(), rook0.total());
         let mut ada_expected = ada0;
@@ -270,7 +275,7 @@ fn offers_to_a_bot_follow_its_answer() {
         ada_expected[get] += 1;
         assert_eq!(ada1, ada_expected);
     } else {
-        assert!(text.contains("Rook declines."));
+        assert!(text.contains("Rook declines Ada's offer"), "{text}");
         assert_eq!((ada1, rook1), (ada0, rook0));
     }
 }
@@ -280,19 +285,31 @@ fn offers_between_humans_ask_the_other_human() {
     let seats = || vec![Seat::human("Ada"), Seat::human("Bob")];
     let (game, give, get) = main_phase_with_cards(&seats, PlayerId(1));
     let (ada0, bob0) = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
-    // Bob first refuses, then accepts an offer that names nobody: with one
-    // other player, it goes to him. (Enter first: the keyboard is handed
-    // to Ada.)
-    let script =
-        format!("\noffer bob 1 {give} for 1 {get}\nn\noffer 1 {give} for 1 {get}\nyes\nq\n");
-    let (_, game, text) = run(game, &script);
-    assert!(text.contains("Bob: Ada offers you"), "{text}");
-    assert!(
-        text.find("Bob accepts.") > text.find("yes\n"),
-        "accepted only once the trade is made: {text}"
+    // Bob first declines, then accepts an offer that names nobody: with one
+    // other player, it goes to him. Every hand-over waits for Enter: to
+    // Ada, to Bob to answer, back to Ada, and so on.
+    let script = format!(
+        "\noffer bob 1 {give} for 1 {get}\n\nn\n\noffer 1 {give} for 1 {get}\n\nyes\n\nq\n"
     );
-    assert!(text.contains("Bob declines."));
-    assert!(text.contains("Bob accepts."));
+    let (_, game, text) = run(game, &script);
+    let question = text.find("Bob: Ada offers you").expect(&text);
+    let handover = text.find("Bob's move — pass the keyboard").unwrap();
+    assert!(
+        handover < question,
+        "Bob answers after the hand-over: {text}"
+    );
+    assert!(text.contains("Accept? (y/n)"), "{text}");
+    assert!(
+        text.find("Bob accepts Ada's offer") > text.find("yes\n"),
+        "accepted only once Bob says so: {text}"
+    );
+    assert!(text.contains("Bob declines Ada's offer"), "{text}");
+    // The keyboard goes back to Ada after each answer.
+    assert_eq!(
+        text.matches("Ada's move — pass the keyboard").count(),
+        3,
+        "{text}"
+    );
     let (ada1, bob1) = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
     let mut ada_expected = ada0;
     ada_expected[give] -= 1;
@@ -522,22 +539,115 @@ fn ada_and_bob_trading() -> (Memory, Resource, Resource) {
 fn offers_to_a_human_never_show_their_hand() {
     let (game, give, lacking) = ada_and_bob_trading();
     let hands = (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap());
+    // Enter for Ada; the offer; Enter for Bob; Enter to decline; Enter for
+    // Ada; a malformed offer; quit.
     let script =
-        format!("\noffer bob 1 {give} for 1 {lacking}\noffer bob 1 {give} for 1 {give}\nq\n");
+        format!("\noffer bob 1 {give} for 1 {lacking}\n\n\n\noffer bob 1 {give} for 1 {give}\nq\n");
     let (_, game, text) = run(game, &script);
-    assert!(text.contains("Bob cannot pay that."), "{text}");
+    // The offer is made, and nothing tells Ada whether Bob can pay.
+    let made = text
+        .find(&format!("Ada offers Bob 1 {give} for 1 {lacking}"))
+        .expect(&text);
+    let (before_bob, rest) = text.split_at(text.find("Bob's move — pass the keyboard").unwrap());
+    assert!(made < before_bob.len(), "{text}");
+    assert!(!before_bob.contains("Bob's hand"), "{text}");
+    assert!(!before_bob.contains("cannot pay"), "{text}");
+    // Only once Bob has the keyboard is he told he cannot pay, and he may
+    // only decline (he is never asked to accept).
+    let (bobs_turn, after) = rest.split_at(rest.find("Ada's move — pass the keyboard").unwrap());
     assert!(
-        text.contains("a resource cannot be on both sides of a trade"),
+        bobs_turn.contains("You cannot pay that, so you can only decline."),
         "{text}"
     );
-    // Bob was never asked, and neither his hand nor his holdings were shown.
+    assert!(
+        bobs_turn.find("press Enter when Bob") < bobs_turn.find("Bob's hand"),
+        "{text}"
+    );
     assert!(!text.contains("Accept?"), "{text}");
-    assert!(!text.contains("Bob's hand"), "{text}");
+    assert!(bobs_turn.contains("Bob declines Ada's offer"), "{text}");
+    assert!(
+        !after.contains("Bob's hand") && !after.contains("cannot pay"),
+        "{text}"
+    );
+    assert!(
+        after.contains("a resource cannot be on both sides of a trade"),
+        "{text}"
+    );
     assert!(!text.contains("not enough resources"), "{text}");
     assert_eq!(
         (game.hand(ADA).unwrap(), game.hand(PlayerId(1)).unwrap()),
         hands
     );
+}
+
+/// Regression: `q` at the "press Enter to decline" prompt declined the
+/// offer instead of quitting, unlike every other prompt.
+#[test]
+fn quit_at_a_forced_decline_quits_and_leaves_the_offer_pending() {
+    let (game, give, lacking) = ada_and_bob_trading();
+    let script = format!("\noffer bob 1 {give} for 1 {lacking}\n\nq\n");
+    let (_, game, text) = run(game, &script);
+    assert!(text.contains("You cannot pay that"), "{text}");
+    assert!(!text.contains("Bob declines"), "{text}");
+    assert_eq!(phase(&game), Phase::Offer, "{text}");
+    assert!(game.offer().unwrap().is_some());
+}
+
+/// Ada (human, seat 0) with bots, at the moment a bot's offer to her waits
+/// for her answer.
+fn a_bot_offers_to_ada() -> Memory {
+    for seed in 0..80 {
+        let mut game = ada_and_bots(seed);
+        let found = advance(&mut game, |g| {
+            phase(g) == Phase::Offer
+                && g.offer().unwrap().is_some_and(|o| o.responder == ADA)
+                && g.legal_actions(ADA).unwrap().contains(&Action::AcceptTrade)
+        });
+        if found {
+            return game;
+        }
+    }
+    panic!("no bot ever offered Ada a trade she could pay for");
+}
+
+#[test]
+fn a_bots_offer_asks_the_human() {
+    let game = a_bot_offers_to_ada();
+    let offer = game.offer().unwrap().unwrap();
+    let proposer = ["Ada", "Rook", "Wren"][usize::try_from(offer.proposer.0).unwrap()];
+    // An answer that is neither yes nor no is asked again.
+    let (_, _, text) = run(game, "maybe\ny\nq\n");
+    assert!(
+        text.contains(&format!("Ada: {proposer} offers you")),
+        "{text}"
+    );
+    assert!(text.contains("Ada's hand:"), "{text}");
+    assert_eq!(text.matches("Accept? (y/n)").count(), 2, "{text}");
+    assert!(text.contains("answer y to accept"), "{text}");
+    assert!(
+        text.contains(&format!("Ada accepts {proposer}'s offer")),
+        "{text}"
+    );
+    // The cards move at once. (Ada's hand is not compared at the end: the
+    // bots play on, and their rolls can pay her.)
+    let accepted = text.find("accepts").unwrap();
+    assert!(
+        text[accepted..].contains(&format!("{proposer} gave Ada "))
+            && text[accepted..].contains(&format!("Ada gave {proposer} ")),
+        "{text}"
+    );
+    // Declining changes nothing; quitting leaves the offer pending.
+    let (_, _, text) = run(a_bot_offers_to_ada(), "n\nq\n");
+    assert!(
+        text.contains(&format!("Ada declines {proposer}'s offer")),
+        "{text}"
+    );
+    let declined = &text[text.find("declines").unwrap()..];
+    let until_roll = &declined[..declined.find("rolled").unwrap_or(declined.len())];
+    assert!(!until_roll.contains(" gave "), "{text}");
+    let (outcome, after, _) = run(a_bot_offers_to_ada(), "q\n");
+    assert_eq!(outcome, Outcome::Quit);
+    assert_eq!(phase(&after), Phase::Offer);
 }
 
 #[test]
