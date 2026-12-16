@@ -81,14 +81,19 @@ impl Step {
 }
 
 impl fmt::Display for Step {
-    /// Renders the step as a shell line, e.g. `A=1 cargo test --release`.
+    /// Renders the step as a shell line, e.g. `A=1 cargo test --release`;
+    /// an argument holding a space is single-quoted.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (key, value) in &self.env {
             write!(f, "{key}={value} ")?;
         }
         f.write_str(&self.program)?;
         for arg in &self.args {
-            write!(f, " {arg}")?;
+            if arg.contains(' ') {
+                write!(f, " '{arg}'")?;
+            } else {
+                write!(f, " {arg}")?;
+            }
         }
         Ok(())
     }
@@ -123,6 +128,12 @@ mod tests {
     fn display_renders_env_program_and_args() {
         let step = Step::cargo(&["test", "--release"]).env("A", "1");
         assert_eq!(step.to_string(), "A=1 cargo test --release");
+    }
+
+    #[test]
+    fn display_quotes_arguments_with_spaces() {
+        let step = Step::new("codesign", &["-s", "-", "dist/Tuple Isles.app"]);
+        assert_eq!(step.to_string(), "codesign -s - 'dist/Tuple Isles.app'");
     }
 
     #[test]

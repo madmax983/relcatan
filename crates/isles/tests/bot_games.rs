@@ -8,8 +8,12 @@
 
 use isles::rel::{int, relation, row, text};
 use isles::rng::Rng;
-use isles::schema::{heading, names};
-use isles::{Action, Bundle, Config, Event, Game, Phase, PlayerId, Resource, Seat, bot, cost};
+use std::collections::BTreeMap;
+
+use isles::schema::{heading, knowledge_relation, names};
+use isles::{
+    Action, Bundle, Config, Event, Game, Knowledge, Phase, PlayerId, Resource, Seat, bot, cost,
+};
 use relvar::{Assignment, InMemoryEngine};
 
 /// Most moves a game may take before the test calls it stuck.
@@ -31,6 +35,9 @@ struct Outcome {
     moves: usize,
     /// Offers made, accepted and declined.
     offers: (usize, usize, usize),
+    /// Summed over every move (with `check`): cards in all hands, and how
+    /// many of them the table surely knew (the lows).
+    known_cards: (u64, u64),
 }
 
 fn new_game(seed: u64, seats: usize) -> Game<InMemoryEngine> {
@@ -60,6 +67,7 @@ fn play(seed: u64, players: &[Player], check: bool) -> Outcome {
     let mut rng = Rng::new(seed ^ 0xD1CE);
     let mut moves = 0;
     let mut offers = (0, 0, 0);
+    let mut known_cards = (0, 0);
     while moves < MAX_MOVES {
         let awaiting = game.awaiting().unwrap();
         let Some(&p) = awaiting.first() else { break };
@@ -94,6 +102,18 @@ fn play(seed: u64, players: &[Player], check: bool) -> Outcome {
                 _ => {}
             }
         }
+        if check {
+            // The table's knowledge contains every hand after every move.
+            for (q, k) in game.knowledge().unwrap() {
+                let hand = game.hand(q).unwrap();
+                assert!(
+                    k.contains(&hand),
+                    "seed {seed}: after {action:?}, {q}'s {hand} is outside {k:?}"
+                );
+                known_cards.0 += u64::from(hand.total());
+                known_cards.1 += u64::from(k.low.total());
+            }
+        }
         moves += 1;
     }
     let winner = game.winner().unwrap();
@@ -104,6 +124,7 @@ fn play(seed: u64, players: &[Player], check: bool) -> Outcome {
         turns,
         moves,
         offers,
+        known_cards,
     }
 }
 
@@ -177,6 +198,24 @@ fn bots_propose_trades_to_each_other_and_complete_them() {
     }
     println!("{made} offers: {accepted} accepted, {declined} declined");
     assert!(accepted > 0, "no bot ever accepted a bot's offer");
+}
+
+#[test]
+fn bot_games_keep_the_tables_knowledge_sound_and_sharp() {
+    // Sound after every move (checked in `play`), and far from the trivial
+    // bounds: the table surely knows a good share of the cards in hand.
+    let (mut cards, mut surely) = (0, 0);
+    for seats in 2..=4 {
+        let out = play(500 + seats as u64, &bots(seats), true);
+        cards += out.known_cards.0;
+        surely += out.known_cards.1;
+    }
+    println!("the table surely knew {surely} of {cards} cards in hand, over every move");
+    assert!(surely > 0, "no low bound above zero in any bot game");
+    assert!(
+        surely * 2 > cards,
+        "the table surely knew only {surely} of {cards} cards"
+    );
 }
 
 #[test]
@@ -272,8 +311,24 @@ fn to_main_phase(seed: u64, seats: usize) -> Game<InMemoryEngine> {
 }
 
 /// Gives `p` exactly `hand`, moving the difference to or from the bank so
-/// that cards are still conserved.
+/// that cards are still conserved. The table is told only the new hand's
+/// size: what it knows of `p`'s hand becomes [`Knowledge::vague`] for that
+/// many cards, so two hands of the same size set this way are equally
+/// known.
 fn set_hand(game: Game<InMemoryEngine>, p: PlayerId, hand: Bundle) -> Game<InMemoryEngine> {
+    let mut known = game.knowledge().unwrap();
+    known.insert(p, Knowledge::vague(hand.total()));
+    set_hand_known(game, p, hand, &known)
+}
+
+/// Sets `p`'s hand as [`set_hand`] does, and the table's knowledge of every
+/// hand to `known`.
+fn set_hand_known(
+    game: Game<InMemoryEngine>,
+    p: PlayerId,
+    hand: Bundle,
+    known: &BTreeMap<PlayerId, Knowledge>,
+) -> Game<InMemoryEngine> {
     let old = game.hand(p).unwrap();
     let mut bank = game.bank().unwrap();
     for r in Resource::ALL {
@@ -314,6 +369,10 @@ fn set_hand(game: Game<InMemoryEngine>, p: PlayerId, hand: Bundle) -> Game<InMem
         (
             names::BANK,
             Assignment::Replace(relation(heading(names::BANK), bank_rows).unwrap()),
+        ),
+        (
+            names::KNOWN,
+            Assignment::Replace(knowledge_relation(known).unwrap()),
         ),
     ])
     .unwrap();
@@ -483,6 +542,11 @@ fn a_bot_answers_an_offer_as_accepts_trade_says() {
 /// hands, so its public offer told the table what a human held. The choice
 /// must depend only on what everyone can see: swapping two opponents' hands
 /// of the same size changes nothing.
+///
+/// What the table knows of a hand is public and the bot may use it, so the
+/// two hands must be equally known for the swap to be a fair test:
+/// [`set_hand`] tells the table only each new hand's size, so both
+/// opponents' knowledge is `Knowledge::vague(3)` either way.
 #[test]
 fn a_bot_chooses_its_trade_partner_without_reading_their_hand() {
     let (p0, p1, p2) = (PlayerId(0), PlayerId(1), PlayerId(2));
@@ -506,9 +570,204 @@ fn a_bot_chooses_its_trade_partner_without_reading_their_hand() {
         };
         let one_way = choose(grain, timber);
         assert_eq!(one_way, choose(timber, grain), "seed {seed}");
+        let g = set_hand(set_hand(to_main_phase(seed, 3), p0, mine), p1, grain);
+        let g = set_hand(g, p2, timber);
+        assert_eq!(g.known(p1).unwrap(), g.known(p2).unwrap());
         if matches!(one_way, Action::OfferTrade { .. }) {
             offers += 1;
         }
     }
     assert!(offers > 0, "no seed made the bot offer a trade");
+}
+
+/// A citadel lacks one grain and two clay are spare (as in the test above),
+/// with partners' hands and what the table knows of them set for each seed
+/// where player 0 reaches the main phase first: the bot's offer, if any.
+fn offer_with_known(seed: u64, p1: (Bundle, Knowledge), p2: (Bundle, Knowledge)) -> Option<Action> {
+    let (p0, one, two) = (PlayerId(0), PlayerId(1), PlayerId(2));
+    let mine = Bundle::from_pairs(&[
+        (Resource::Clay, 2),
+        (Resource::Grain, 1),
+        (Resource::Copper, 3),
+    ]);
+    let game = to_main_phase(seed, 3);
+    if game.turn_state().unwrap().current != p0 {
+        return None;
+    }
+    let mut game = set_hand(game, p0, mine);
+    for (p, (hand, k)) in [(one, p1), (two, p2)] {
+        let mut known = game.knowledge().unwrap();
+        known.insert(p, k);
+        game = set_hand_known(game, p, hand, &known);
+    }
+    Some(bot::choose(&game, p0).unwrap())
+}
+
+/// A partner's hand and what the table knows of it.
+type Partner = (Bundle, Knowledge);
+
+/// Both ways round: `(seen, unseen)` for players 1 and 2, then swapped.
+/// Yields the seat given `seen` and the two `(hand, knowledge)` pairs.
+const fn both_ways(seen: Partner, unseen: Partner) -> [(PlayerId, Partner, Partner); 2] {
+    [(PlayerId(1), seen, unseen), (PlayerId(2), unseen, seen)]
+}
+
+#[test]
+fn a_bot_asks_a_partner_the_table_knows_holds_the_card() {
+    // Both opponents hold a timber and two grain; the table saw one's hand,
+    // while the other's could be anything. A card the seen hand surely
+    // holds is asked of that player whenever they would accept, which the
+    // bot can tell from the known hand. (A bot blind to the table's
+    // knowledge asks the same seat both ways round.)
+    let hand = Bundle::from_pairs(&[(Resource::Timber, 1), (Resource::Grain, 2)]);
+    let mut asked_seen = 0;
+    for seed in 0..12 {
+        for (seen, p1, p2) in both_ways((hand, Knowledge::exact(hand)), (hand, Knowledge::vague(3)))
+        {
+            let Some(Action::OfferTrade { with, give, get }) = offer_with_known(seed, p1, p2)
+            else {
+                continue;
+            };
+            if with == seen {
+                asked_seen += 1;
+            } else if hand.covers(&get) {
+                let game = set_hand(to_main_phase(seed, 3), seen, hand);
+                assert!(
+                    !bot::accepts_trade(&game, seen, PlayerId(0), &give, &get).unwrap(),
+                    "seed {seed}: asked {with} for {get} though {seen} surely holds it"
+                );
+            }
+        }
+    }
+    assert!(
+        asked_seen > 0,
+        "no seed asked the partner whose hand was seen"
+    );
+}
+
+#[test]
+fn a_bot_never_asks_a_partner_who_surely_lacks_the_card() {
+    // One opponent surely holds only salt (the table saw three); the
+    // other's three cards are unknown. Nobody is asked for a card the
+    // table knows they lack.
+    let salt = Bundle::of(Resource::Salt, 3);
+    let seen = (salt, Knowledge::exact(salt));
+    let unseen = (Bundle::of(Resource::Grain, 3), Knowledge::vague(3));
+    let mut offers = 0;
+    for seed in 0..12 {
+        for (lacking, p1, p2) in both_ways(seen, unseen) {
+            if let Some(Action::OfferTrade { with, get, .. }) = offer_with_known(seed, p1, p2) {
+                offers += 1;
+                let known = if with == lacking { seen.1 } else { unseen.1 };
+                assert!(
+                    known.may_cover(&get),
+                    "seed {seed}: asked {with} for {get}, which the table knows they lack"
+                );
+            }
+        }
+    }
+    assert!(offers > 0, "no seed made the bot offer a trade");
+}
+
+// ---- the bot's counsel for a human proposer -----------------------------------
+
+/// Offers of one or two cards for one, every resource pair.
+fn small_offers() -> Vec<(Bundle, Bundle)> {
+    let mut out = Vec::new();
+    for give in Resource::ALL {
+        for get in Resource::ALL {
+            if give != get {
+                out.push((Bundle::of(give, 1), Bundle::of(get, 1)));
+                out.push((Bundle::of(give, 2), Bundle::of(get, 1)));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn trade_counsel_answers_as_the_bot_does_when_the_hand_is_known() {
+    // When the table knows a partner's hand card for card, the counsel's
+    // verdict is the bot's real answer to every offer it can pay.
+    let (me, partner) = (PlayerId(0), PlayerId(1));
+    let hand = Bundle::from_pairs(&[(Resource::Grain, 2), (Resource::Clay, 1)]);
+    let mut welcomed = 0;
+    for seed in 0..6 {
+        let game = to_main_phase(seed, 3);
+        let mut known = game.knowledge().unwrap();
+        known.insert(partner, Knowledge::exact(hand));
+        let game = set_hand_known(game, partner, hand, &known);
+        let counsel = bot::TradeCounsel::read(&game, me).unwrap();
+        for (give, get) in small_offers() {
+            if !hand.covers(&get) {
+                continue;
+            }
+            let real = bot::accepts_trade(&game, partner, me, &give, &get).unwrap();
+            assert_eq!(
+                counsel.may_welcome(partner, &give, &get),
+                real,
+                "seed {seed}: {give} for {get}"
+            );
+            welcomed += usize::from(real);
+        }
+        assert!(!counsel.may_welcome(me, &Bundle::of(Resource::Salt, 1), &hand));
+        assert!(!counsel.may_welcome(PlayerId(9), &Bundle::of(Resource::Salt, 1), &hand));
+    }
+    assert!(welcomed > 0, "no offer was ever welcome");
+}
+
+#[test]
+fn trade_counsel_never_reads_the_partners_hand() {
+    // Two opponents equally known to the table (three unseen cards each)
+    // with different hands, both ways round: the counsel's verdicts are
+    // the same, so it cannot have read either hand.
+    let (me, p1, p2) = (PlayerId(0), PlayerId(1), PlayerId(2));
+    let grain = Bundle::of(Resource::Grain, 3);
+    let timber = Bundle::of(Resource::Timber, 3);
+    for seed in 0..6 {
+        let verdicts = |a: Bundle, b: Bundle| {
+            let game = set_hand(set_hand(to_main_phase(seed, 3), p1, a), p2, b);
+            let counsel = bot::TradeCounsel::read(&game, me).unwrap();
+            small_offers()
+                .iter()
+                .map(|(give, get)| {
+                    (
+                        counsel.may_welcome(p1, give, get),
+                        counsel.may_welcome(p2, give, get),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            verdicts(grain, timber),
+            verdicts(timber, grain),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn trade_counsel_yields_are_what_the_dice_produce() {
+    // Pips per 36 rolls: every roll but 7, weighted by its chances, of
+    // what the production query collects for it.
+    for seed in [1, 4, 9] {
+        let game = to_main_phase(seed, 4);
+        let counsel = bot::TradeCounsel::read(&game, PlayerId(0)).unwrap();
+        let mut expected: BTreeMap<PlayerId, [u32; 5]> = BTreeMap::new();
+        for roll in (2..=12).filter(|r| *r != 7) {
+            for (p, b) in game.production(roll).unwrap() {
+                let e = expected.entry(p).or_default();
+                for r in Resource::ALL {
+                    e[r.index()] += isles::board::pips(roll) * b[r];
+                }
+            }
+        }
+        for p in (0..4).map(PlayerId) {
+            assert_eq!(
+                counsel.yields(p),
+                expected.get(&p).copied().unwrap_or_default(),
+                "seed {seed}, player {p}"
+            );
+        }
+    }
 }

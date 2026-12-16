@@ -92,6 +92,21 @@ grain". Every offer is made openly, at the table.
 
 Only the player whose turn it is may offer; other players may only answer.
 
+## What the table knows
+
+Your hand is secret, but most of what happens to it is not: everyone sees
+the cards you collect, pay, discard, trade and offer, and everyone always
+knows how many cards you hold. From these alone the table can often tell
+exactly what you hold, or at least a range for each resource ("between 1 and
+3 clay"). A raid is seen, but not the card it takes, so after a raid the
+table knows less about both players. When a decree takes a resource from
+everyone, the table knows that nobody but its player holds any.
+
+The game keeps this public knowledge for everyone (the `scores` view and
+`query KNOWN` in the terminal game show it). The computer players choose
+whom to offer a trade by it, and by nothing else: they never look at
+another player's hand.
+
 ## Charters
 
 Buy the top card of the charter deck. A charter cannot be played on the turn

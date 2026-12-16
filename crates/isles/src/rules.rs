@@ -331,7 +331,8 @@ impl<E: StorageEngine> Game<E> {
                 let pick = ch.state.rng.below(u64::from(hand.total())) as u32;
                 let resource = nth_card(&hand, pick)
                     .ok_or_else(|| GameError::Corrupt("raid picked a missing card".to_string()))?;
-                ledger.transfer(v, p, &Bundle::of(resource, 1))?;
+                // The table sees a card change hands, not which one.
+                ledger.raid(v, p, resource)?;
                 ch.ledger = Some(ledger);
                 ch.event(Event::Raided {
                     thief: p,
@@ -546,6 +547,13 @@ impl<E: StorageEngine> Game<E> {
                         bundle,
                     });
                 }
+                // Everyone else gave all they had: the table now knows they
+                // hold none, including those who gave nothing.
+                let others: Vec<PlayerId> =
+                    ledger.hands.keys().copied().filter(|&q| q != p).collect();
+                for q in others {
+                    ledger.reveal(q, *r, 0)?;
+                }
                 ch.ledger = Some(ledger);
             }
             _ => {}
@@ -626,14 +634,19 @@ impl<E: StorageEngine> Game<E> {
                  trade with the bank or end your turn"
             )));
         }
-        let hand = self.hand(p)?;
+        let mut ledger = self.ledger()?;
+        let hand = ledger.hand(p);
         if !hand.covers(give) {
             return Err(GameError::CannotAfford {
                 need: *give,
                 have: hand,
             });
         }
+        // An offer is made openly, and the proposer must hold what they
+        // give: the table learns that much of their hand.
+        ledger.shows(p, give)?;
         let mut ch = Changes::new(state);
+        ch.ledger = Some(ledger);
         ch.insert(
             n::OFFER,
             row(&[int("game_id", 1), int("responder", with.0)])?,
@@ -703,6 +716,23 @@ impl<E: StorageEngine> Game<E> {
                 bundle: offer.get,
             });
         } else {
+            // The offer is the latest made this turn: record its cards
+            // under its number, so the refusal outlives a save.
+            let offer_no = i64::try_from(self.offers_made()?.len())
+                .map_err(|_| GameError::Corrupt("too many offers".to_string()))?;
+            for (which, bundle) in [(side::GIVE, &offer.give), (side::GET, &offer.get)] {
+                for (r, k) in bundle.iter() {
+                    ch.insert(
+                        n::DECLINED,
+                        row(&[
+                            int("offer_no", offer_no),
+                            text("side", which),
+                            text("resource", r.name()),
+                            int("amount", i64::from(k)),
+                        ])?,
+                    )?;
+                }
+            }
             ch.event(Event::OfferDeclined {
                 proposer,
                 responder,
@@ -726,6 +756,7 @@ impl<E: StorageEngine> Game<E> {
         ch.state.free_causeways = 0;
         ch.replace(n::DICE, relation(heading(n::DICE), [])?);
         // The next player starts with a fresh allowance of offers.
+        ch.replace(n::DECLINED, relation(heading(n::DECLINED), [])?);
         ch.replace(n::OFFERED, relation(heading(n::OFFERED), [])?);
         ch.event(Event::TurnBegan {
             player: next,

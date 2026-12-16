@@ -131,6 +131,56 @@ impl<E: StorageEngine> Game<E> {
         Ok(made.into_iter().map(|(_, p)| p).collect())
     }
 
+    /// The offers the current player made this turn that were declined,
+    /// in the order they were made. Public: everyone saw them refused.
+    ///
+    /// # Errors
+    ///
+    /// A database or algebra error, or [`GameError::Corrupt`] for a
+    /// malformed record.
+    pub fn offers_declined(&self) -> Result<Vec<Offer>> {
+        let proposer = self.turn_state()?.current;
+        let lines = self.rel(n::DECLINED)?;
+        let mut made = self
+            .rel(n::OFFERED)?
+            .tuples()
+            .map(|t| Ok((get_int(t, "offer_no")?, PlayerId(get_int(t, "responder")?))))
+            .collect::<Result<Vec<_>>>()?;
+        made.sort_unstable();
+        let mut out = Vec::new();
+        for (no, responder) in made {
+            let side = |which: &'static str| -> Result<Bundle> {
+                let rows = lines
+                    .restrict(move |t| {
+                        crate::rel::text_of(t, "side") == Some(which)
+                            && get_int(t, "offer_no").ok() == Some(no)
+                    })
+                    .project(&["resource", "amount"])
+                    .alg()?;
+                crate::schema::bundle_from(&rows)
+            };
+            let (give, get) = (
+                side(crate::schema::side::GIVE)?,
+                side(crate::schema::side::GET)?,
+            );
+            match (give.is_empty(), get.is_empty()) {
+                (true, true) => {}
+                (false, false) => out.push(Offer {
+                    proposer,
+                    responder,
+                    give,
+                    get,
+                }),
+                _ => {
+                    return Err(GameError::Corrupt(format!(
+                        "declined offer {no} has only one side"
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Corners with a building.
     fn occupied(&self) -> Result<Relation> {
         self.rel(n::BUILDING)?.project(&["vertex_id"]).alg()

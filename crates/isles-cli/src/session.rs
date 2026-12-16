@@ -1056,6 +1056,7 @@ impl<E: StorageEngine, R: BufRead, W: Write> Session<E, R, W> {
             turn: state.turn,
             phase: state.phase.to_string(),
             current: state.current,
+            known: self.game.knowledge()?,
         };
         Ok(render::scores(
             &standing,

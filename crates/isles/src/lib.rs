@@ -10,6 +10,8 @@
 //! - [`Game`] reads the state with relational algebra ([`queries`]) and plays
 //!   each move as one transaction of relational assignments ([`rules`]).
 //! - [`kernel`] holds the arithmetic whose properties are proved with Verus.
+//! - [`Knowledge`] is what the whole table can deduce about each hand from
+//!   public moves, kept in the `KNOWN` relvar.
 //! - [`bot`] plays a seat.
 //!
 //! ```
@@ -32,6 +34,7 @@ pub mod domain;
 pub mod error;
 pub mod game;
 pub mod kernel;
+pub mod knowledge;
 pub mod queries;
 pub mod rel;
 pub mod rng;
@@ -45,4 +48,5 @@ pub use domain::{
 };
 pub use error::{GameError, Result};
 pub use game::{Config, Game, PlayerInfo, Seat, SeatKind, TurnState};
+pub use knowledge::Knowledge;
 pub use queries::{Offer, Score};

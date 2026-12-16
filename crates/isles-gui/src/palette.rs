@@ -2,6 +2,7 @@
 
 use isles::{PlayerId, Resource, Terrain};
 
+use crate::assist::Tone;
 use crate::table::TradeNews;
 
 /// The sea around the island.
@@ -57,6 +58,17 @@ pub const fn news(n: TradeNews) -> u32 {
         TradeNews::Offered => ACCENT,
         TradeNews::Accepted => ACCEPTED,
         TradeNews::Declined => ERROR,
+    }
+}
+
+/// The colour of a line of the trade assistant's preview: good news
+/// (green), a warning (red) or neither (muted).
+#[must_use]
+pub const fn tone(t: Tone) -> u32 {
+    match t {
+        Tone::Good => ACCEPTED,
+        Tone::Bad => ERROR,
+        Tone::Plain => MUTED,
     }
 }
 
@@ -164,6 +176,12 @@ mod tests {
         ];
         assert!(all[0] != all[1] && all[1] != all[2] && all[0] != all[2]);
         assert_ne!(TRADE, TRADE_BG);
+    }
+
+    #[test]
+    fn each_tone_of_the_trade_preview_has_its_own_colour() {
+        let all = [tone(Tone::Good), tone(Tone::Bad), tone(Tone::Plain)];
+        assert!(all[0] != all[1] && all[1] != all[2] && all[0] != all[2]);
     }
 
     #[test]

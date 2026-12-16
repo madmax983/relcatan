@@ -10,7 +10,9 @@ mod rules_support;
 
 use isles::{Action, Bundle, EdgeId, PlayerId, Resource, TileId, VertexId};
 use proptest::prelude::*;
-use rules_support::{G, assert_conserved, new_game, points, snapshot, some_offer};
+use rules_support::{
+    G, assert_conserved, assert_knowledge_sound, new_game, points, snapshot, some_offer,
+};
 
 /// Case count: `default`, or `ISLES_PROPTEST_CASES` for a deeper search
 /// (for example `ISLES_PROPTEST_CASES=500 cargo test --release --test properties`).
@@ -77,6 +79,7 @@ fn play(seed: u64, players: usize, choices: &[u32]) -> G {
             panic!("listed move {a:?} by {p} refused: {e}");
         }
         assert_conserved(&game);
+        assert_knowledge_sound(&game);
         assert_not_stuck(&game);
         if let Some(before) = before {
             assert!(points(&game, p) >= before, "{a:?} cost {p} points");

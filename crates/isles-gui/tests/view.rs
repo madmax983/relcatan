@@ -23,6 +23,15 @@ fn open(
     seats: Vec<Seat>,
     delay: Duration,
 ) -> (WindowHandle<View>, VisualTestContext) {
+    open_sized(cx, seats, delay, size(px(1400.0), px(900.0)))
+}
+
+fn open_sized(
+    cx: &mut TestAppContext,
+    seats: Vec<Seat>,
+    delay: Duration,
+    window_size: gpui::Size<gpui::Pixels>,
+) -> (WindowHandle<View>, VisualTestContext) {
     let game = Game::new_in_memory(&Config { seed: 21, seats }).unwrap();
     let table = Table::new(
         game,
@@ -32,9 +41,7 @@ fn open(
         },
     )
     .unwrap();
-    let window = cx.open_window(size(px(1400.0), px(900.0)), |_, cx| {
-        IslesView::new(table, cx)
-    });
+    let window = cx.open_window(window_size, |_, cx| IslesView::new(table, cx));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     window
         .update(&mut vcx, |view, window, cx| {
@@ -316,13 +323,25 @@ fn command(window: WindowHandle<View>, cx: &mut VisualTestContext, command: Comm
 }
 
 /// Builds a one-for-one offer from the open picker: a card the proposer
-/// holds for one they do not give.
+/// holds for one they do not give and the table does not know the partner
+/// to lack (the picker will not send an offer they surely cannot pay).
 fn one_for_one(window: WindowHandle<View>, cx: &mut VisualTestContext) -> (Resource, Resource) {
-    let hand = read(window, cx, |v| {
-        v.snapshot().unwrap().hand.clone().unwrap().cards
+    let (hand, known) = read(window, cx, |v| {
+        let s = v.snapshot().unwrap();
+        let trading = s.trading.clone().unwrap();
+        let with = s.picks.offer.unwrap().with;
+        (trading.hand, trading.partner(with).unwrap().known)
     });
-    let give = Resource::ALL.into_iter().find(|r| hand[*r] > 0).unwrap();
-    let get = Resource::ALL.into_iter().find(|r| *r != give).unwrap();
+    let (give, get) = Resource::ALL
+        .into_iter()
+        .filter(|r| hand[*r] > 0)
+        .find_map(|give| {
+            Resource::ALL
+                .into_iter()
+                .find(|r| *r != give && known.high[*r] > 0)
+                .map(|get| (give, get))
+        })
+        .unwrap();
     command(window, cx, Command::OfferMore(Side::Give, give));
     command(window, cx, Command::OfferMore(Side::Get, get));
     (give, get)
@@ -402,4 +421,95 @@ fn a_human_answers_another_humans_offer_after_the_hand_over(cx: &mut TestAppCont
     cx.simulate_keystrokes("space");
     assert_eq!(screen(&mut cx), Screen::Board);
     assert!(read(window, &cx, |v| v.failure().is_none()));
+}
+
+/// The human may offer a trade and the trade assistant has an idea.
+fn has_ideas(v: &View) -> bool {
+    may_offer(v)
+        && v.snapshot()
+            .and_then(|s| s.trading.as_ref())
+            .is_some_and(|t| t.blocked().is_none() && !t.ideas.is_empty())
+}
+
+#[gpui::test]
+fn a_trade_idea_is_clicked_in_the_picker_and_sent_to_a_bot(cx: &mut TestAppContext) {
+    let (window, mut cx) = open(
+        cx,
+        vec![Seat::human("You"), Seat::bot("Rook"), Seat::bot("Wren")],
+        Duration::from_millis(50),
+    );
+    assert!(drive(window, &mut cx, has_ideas));
+    assert_eq!(
+        read(window, &cx, |v| v.idea_position(0)),
+        None,
+        "picker closed"
+    );
+    cx.simulate_keystrokes("t");
+    let ideas = read(window, &cx, |v| {
+        v.snapshot().unwrap().trading.clone().unwrap().ideas
+    });
+    let draft =
+        |cx: &VisualTestContext| read(window, cx, |v| v.snapshot().unwrap().picks.offer.unwrap());
+    let terms = |d: isles_gui::trade::Draft| (d.with, d.give, d.get);
+    let idea_terms = |i: usize| (ideas[i].with, ideas[i].give, ideas[i].get);
+    assert_ne!(terms(draft(&cx)), idea_terms(0), "the picker opens empty");
+    // Clicking the first idea fills the offer.
+    let position = read(window, &cx, |v| v.idea_position(0)).expect("idea 0 is painted");
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    cx.simulate_click(position, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(terms(draft(&cx)), idea_terms(0));
+    // Tab moves to the next idea, and a digit picks one.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(terms(draft(&cx)), idea_terms(1 % ideas.len()));
+    cx.simulate_keystrokes("1");
+    assert_eq!(terms(draft(&cx)), idea_terms(0));
+    let preview = read(window, &cx, |v| v.snapshot().unwrap().offer_preview.clone());
+    assert_ne!(preview, Vec::new());
+    cx.simulate_keystrokes("enter");
+    let s = read(window, &cx, |v| v.snapshot().cloned().unwrap());
+    assert_eq!(s.phase, Phase::Offer);
+    let offer = s.offer.unwrap();
+    assert_eq!(
+        (offer.responder, offer.give, offer.get),
+        idea_terms(0),
+        "the idea was sent"
+    );
+    // The bot answers on its timer.
+    cx.executor().advance_clock(Duration::from_millis(60));
+    let s = read(window, &cx, |v| v.snapshot().cloned().unwrap());
+    assert_eq!(s.phase, Phase::Main);
+    assert_ne!(s.toast.unwrap().news, TradeNews::Offered);
+    assert!(read(window, &cx, |v| v.failure().is_none()));
+}
+
+#[gpui::test]
+fn regression_send_and_the_offer_warnings_fit_in_the_smallest_window(cx: &mut TestAppContext) {
+    // Five ideas once pushed the preview's warnings and Send below the edge
+    // of a window at its minimum size (1100 x 720, see main.rs).
+    let (window, mut cx) = open_sized(
+        cx,
+        vec![Seat::human("You"), Seat::bot("Rook"), Seat::bot("Wren")],
+        Duration::from_millis(50),
+        size(px(1100.0), px(720.0)),
+    );
+    // A turn with the most ideas the picker shows: the longest list.
+    let full = |v: &View| {
+        has_ideas(v)
+            && v.snapshot()
+                .and_then(|s| s.trading.as_ref())
+                .is_some_and(|t| t.ideas.len() == isles_gui::assist::IDEAS_SHOWN)
+    };
+    assert!(drive(window, &mut cx, full));
+    cx.simulate_keystrokes("t");
+    let ideas = isles_gui::assist::IDEAS_SHOWN;
+    cx.simulate_keystrokes(&ideas.to_string());
+    let send = read(window, &cx, View::send_bounds).expect("Send is painted");
+    assert!(
+        send.bottom() <= px(720.0),
+        "Send ends at {:?}, below the window",
+        send.bottom()
+    );
+    // And the last idea's row is painted too.
+    assert!(read(window, &cx, |v| v.idea_position(ideas - 1)).is_some());
 }

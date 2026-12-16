@@ -7,8 +7,11 @@
 mod rules_support;
 
 use isles::rel::{int, relation, row, text};
-use isles::schema::{CONNECTIVITY, CONSERVATION, heading, names as n};
-use isles::{BuildingKind, Game, Resource};
+use isles::schema::{
+    CONNECTIVITY, CONSERVATION, KNOWLEDGE_COVERS_EVERY_HAND, KNOWLEDGE_IS_SOUND, heading,
+    initial_knowledge, names as n,
+};
+use isles::{BuildingKind, Bundle, Game, Knowledge, PlayerId, Resource};
 use relvar::constraints::ConstraintManagerError;
 use relvar::{
     Assignment, Database, DatabaseError, InMemoryEngine, PersistentEngine, Relation, ScalarValue,
@@ -95,6 +98,17 @@ fn of_player(p: i64, r: Resource) -> impl Fn(&Tuple) -> bool {
     move |t| t.get_typed::<i64>("player_id") == Some(p) && is_resource(r)(t)
 }
 
+/// `KNOWN` replaced by what the table would know of `hand` (a `HAND`
+/// relation) if it knew only each hand's size: so a direct change to the
+/// hands is tested against the other constraints, not against the table's
+/// knowledge.
+fn vaguely_known(hand: &Relation) -> (&'static str, Assignment) {
+    (
+        n::KNOWN,
+        Assignment::Replace(initial_knowledge(hand).unwrap()),
+    )
+}
+
 fn set_up() -> G {
     let mut game = new_game(SEED, 3);
     play_setup(&mut game);
@@ -178,7 +192,8 @@ fn cards_are_never_made_or_lost() {
     assertion(&err, CONSERVATION);
     let err = rejects(set_up(), |db| {
         let hand = shifted(db, n::HAND, of_player(1, Resource::Salt), 2);
-        db.multiple_assign([(n::HAND, Assignment::Replace(hand))])
+        let known = vaguely_known(&hand);
+        db.multiple_assign([(n::HAND, Assignment::Replace(hand)), known])
     });
     assertion(&err, CONSERVATION);
 }
@@ -190,13 +205,110 @@ fn a_card_moved_from_bank_to_hand_is_accepted() {
     let mut db = game.into_database();
     let hand = shifted(&db, n::HAND, of_player(1, Resource::Salt), 2);
     let bank = shifted(&db, n::BANK, is_resource(Resource::Salt), -2);
+    let known = vaguely_known(&hand);
     db.multiple_assign([
         (n::HAND, Assignment::Replace(hand)),
         (n::BANK, Assignment::Replace(bank)),
+        known,
     ])
     .unwrap();
     let game = Game::from_database(db).unwrap();
     rules_support::assert_conserved(&game);
+}
+
+// ---- public card knowledge ---------------------------------------------------------------
+
+#[test]
+fn a_hand_never_leaves_what_the_table_knows_of_it() {
+    // After setup every card was seen: the table knows each hand exactly,
+    // so even a conserving move from the bank contradicts it.
+    let game = set_up();
+    assert!(game.knowledge().unwrap().values().all(Knowledge::is_exact));
+    let err = rejects(game, |db| {
+        let hand = shifted(db, n::HAND, of_player(1, Resource::Salt), 2);
+        let bank = shifted(db, n::BANK, is_resource(Resource::Salt), -2);
+        db.multiple_assign([
+            (n::HAND, Assignment::Replace(hand)),
+            (n::BANK, Assignment::Replace(bank)),
+        ])
+    });
+    assertion(&err, KNOWLEDGE_IS_SOUND);
+    // Nor may the knowledge alone claim more than the hand holds.
+    let err = rejects(set_up(), |db| {
+        let known = db.query(n::KNOWN).unwrap();
+        let tuples: Vec<Tuple> = known
+            .tuples()
+            .map(|t| {
+                let mut t = t.clone();
+                if of_player(0, Resource::Copper)(&t) {
+                    let high = t.get_typed::<i64>("high").unwrap();
+                    set(&mut t, "low", ScalarValue::Int(high + 1));
+                    set(&mut t, "high", ScalarValue::Int(high + 1));
+                }
+                t
+            })
+            .collect();
+        db.multiple_assign([(
+            n::KNOWN,
+            Assignment::Replace(relation(heading(n::KNOWN), tuples).unwrap()),
+        )])
+    });
+    assertion(&err, KNOWLEDGE_IS_SOUND);
+}
+
+#[test]
+fn the_table_knows_something_of_every_hand() {
+    let err = rejects(set_up(), |db| {
+        let known = db
+            .query(n::KNOWN)
+            .unwrap()
+            .restrict(|t| !of_player(2, Resource::Grain)(t));
+        db.multiple_assign([(n::KNOWN, Assignment::Replace(known))])
+    });
+    assertion(&err, KNOWLEDGE_COVERS_EVERY_HAND);
+}
+
+#[test]
+fn known_bounds_are_ordered_and_never_negative() {
+    // Widening a bound is sound, but a low above its high or below zero is
+    // no interval at all.
+    for (low, high) in [(2, 1), (-1, 5)] {
+        let err = rejects(set_up(), |db| {
+            let known = db.query(n::KNOWN).unwrap();
+            let tuples: Vec<Tuple> = known
+                .tuples()
+                .map(|t| {
+                    let mut t = t.clone();
+                    if of_player(1, Resource::Timber)(&t) {
+                        set(&mut t, "low", ScalarValue::Int(low));
+                        set(&mut t, "high", ScalarValue::Int(high));
+                    }
+                    t
+                })
+                .collect();
+            db.multiple_assign([(
+                n::KNOWN,
+                Assignment::Replace(relation(heading(n::KNOWN), tuples).unwrap()),
+            )])
+        });
+        check_violation(&err);
+    }
+}
+
+#[test]
+fn widening_what_the_table_knows_is_accepted() {
+    // The positive control: knowing less is always sound.
+    let game = set_up();
+    let mut db = game.into_database();
+    let known = vaguely_known(&db.query(n::HAND).unwrap());
+    db.multiple_assign([known]).unwrap();
+    let game = Game::from_database(db).unwrap();
+    let total = game.hand(PlayerId(1)).unwrap().total();
+    assert_eq!(
+        game.known(PlayerId(1)).unwrap(),
+        Knowledge::vague(total).tightened(total)
+    );
+    assert_eq!(game.known(PlayerId(1)).unwrap().low, Bundle::EMPTY);
 }
 
 #[test]
@@ -996,6 +1108,105 @@ const OFFER_ASSERTIONS: [&str; 9] = [
 ];
 
 #[test]
+fn regression_a_migration_interrupted_after_creating_known_is_filled_on_resume() {
+    // Creating KNOWN and filling it are two durable statements; a resume
+    // stopped between them leaves KNOWN empty, and the next resume must
+    // still fill it rather than refuse the save for good.
+    let dir = tempfile::tempdir().unwrap();
+    let hands = {
+        let mut game = Game::create(
+            PersistentEngine::open(dir.path()).unwrap(),
+            &rules_support::config(SEED, 3),
+        )
+        .unwrap();
+        for _ in 0..30 {
+            let p = game.awaiting().unwrap()[0];
+            let a = game.legal_actions(p).unwrap()[0].clone();
+            game.apply(p, &a).unwrap();
+        }
+        let hands: Vec<Bundle> = (0..3).map(|i| game.hand(PlayerId(i)).unwrap()).collect();
+        let mut db = game.into_database();
+        for name in [KNOWLEDGE_IS_SOUND, KNOWLEDGE_COVERS_EVERY_HAND] {
+            assert!(db.remove_assertion(name).unwrap(), "{name}");
+        }
+        db.drop_relvar(n::KNOWN).unwrap();
+        // The interrupted migration: KNOWN created, never filled.
+        db.create_relvar(n::KNOWN, heading(n::KNOWN)).unwrap();
+        hands
+    };
+    for _ in 0..2 {
+        let game = Game::resume(PersistentEngine::open(dir.path()).unwrap()).unwrap();
+        let known = game.knowledge().unwrap();
+        for (i, hand) in hands.iter().enumerate() {
+            assert_eq!(known[&PlayerId(i as i64)], Knowledge::vague(hand.total()));
+        }
+    }
+}
+
+#[test]
+fn a_save_from_before_public_knowledge_gets_the_known_relvar() {
+    // An older save has no KNOWN relvar and neither knowledge assertion;
+    // resuming creates it from public information alone: each hand's size.
+    let dir = tempfile::tempdir().unwrap();
+    let hands = {
+        let mut game = Game::create(
+            PersistentEngine::open(dir.path()).unwrap(),
+            &rules_support::config(SEED, 3),
+        )
+        .unwrap();
+        // Past setup, into the first turns, with the first legal move.
+        for _ in 0..30 {
+            let p = game.awaiting().unwrap()[0];
+            let a = game.legal_actions(p).unwrap()[0].clone();
+            game.apply(p, &a).unwrap();
+        }
+        let hands: Vec<Bundle> = (0..3).map(|i| game.hand(PlayerId(i)).unwrap()).collect();
+        let mut db = game.into_database();
+        for name in [KNOWLEDGE_IS_SOUND, KNOWLEDGE_COVERS_EVERY_HAND] {
+            assert!(db.remove_assertion(name).unwrap(), "{name}");
+        }
+        db.drop_relvar(n::KNOWN).unwrap();
+        hands
+    };
+    let mut game = Game::resume(PersistentEngine::open(dir.path()).unwrap()).unwrap();
+    assert!(game.database().relvar_exists(n::KNOWN));
+    let known = game.knowledge().unwrap();
+    assert_eq!(known.len(), hands.len());
+    for (i, hand) in hands.iter().enumerate() {
+        let k = known[&PlayerId(i as i64)];
+        assert_eq!(k, Knowledge::vague(hand.total()), "player {i}");
+        assert!(k.contains(hand));
+    }
+    let declared: Vec<String> = game
+        .database()
+        .declarative_assertions()
+        .iter()
+        .map(|a| a.name().to_string())
+        .collect();
+    for name in [KNOWLEDGE_IS_SOUND, KNOWLEDGE_COVERS_EVERY_HAND] {
+        assert!(declared.iter().any(|d| d == name), "{name}");
+    }
+    // The resumed game plays on, keeping its knowledge sound.
+    for _ in 0..40 {
+        let p = game.awaiting().unwrap()[0];
+        let a = game.legal_actions(p).unwrap()[0].clone();
+        game.apply(p, &a).unwrap();
+        for (p, k) in game.knowledge().unwrap() {
+            assert!(k.contains(&game.hand(p).unwrap()));
+        }
+    }
+    // And the new constraints are enforced on it.
+    let mut db = game.into_database();
+    let err = db
+        .multiple_assign([(
+            n::KNOWN,
+            Assignment::Replace(relation(heading(n::KNOWN), []).unwrap()),
+        )])
+        .unwrap_err();
+    assertion(&err, KNOWLEDGE_COVERS_EVERY_HAND);
+}
+
+#[test]
 fn a_save_from_before_trade_offers_gets_the_offer_relvars() {
     // An older save has neither the offer relvars nor their assertions, and
     // its CHECK constraints do not know the offer phase.
@@ -1018,7 +1229,7 @@ fn a_save_from_before_trade_offers_gets_the_offer_relvars() {
         for name in OFFER_ASSERTIONS {
             assert!(db.remove_assertion(name).unwrap(), "{name}");
         }
-        for name in [n::OFFER_LINE, n::OFFER, n::OFFERED] {
+        for name in [n::DECLINED, n::OFFER_LINE, n::OFFER, n::OFFERED] {
             db.drop_relvar(name).unwrap();
         }
         assert_eq!(
@@ -1027,7 +1238,7 @@ fn a_save_from_before_trade_offers_gets_the_offer_relvars() {
         );
     }
     let mut game = Game::resume(PersistentEngine::open(dir.path()).unwrap()).unwrap();
-    for name in [n::OFFER, n::OFFER_LINE, n::OFFERED] {
+    for name in [n::OFFER, n::OFFER_LINE, n::OFFERED, n::DECLINED] {
         assert!(game.database().relvar_exists(name), "{name}");
         assert_eq!(game.database().query(name).unwrap().cardinality(), 0);
     }

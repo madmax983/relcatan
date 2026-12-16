@@ -7,6 +7,10 @@ name: CI
 # every Linux job that builds the workspace installs them first. It also
 # needs Rust 1.100 (see docs/adr/0006-gpui-desktop-ui.md), so the MSRV job
 # checks every other crate against the workspace's rust-version.
+#
+# The test job also opens the real window on Linux, macOS and Windows
+# (`tuple-isles-gui --smoke`, see docs/adr/0008-desktop-builds-and-macos.md);
+# release.yml packages downloadable builds.
 
 on:
   push:
@@ -56,11 +60,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install the desktop UI's system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
+        # mesa-vulkan-drivers (lavapipe, a software Vulkan driver) and xvfb
+        # let the smoke test open the window on a runner without a GPU or
+        # a display.
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev mesa-vulkan-drivers xvfb
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --release
       - name: Benchmarks compile
         run: cargo bench --workspace --no-run
+      # Opens the real window on a bots-only game, waits until the island is
+      # drawn and the bots have moved, then quits; exits non-zero on any
+      # failure (and on Linux when no display is found, so it cannot pass
+      # headless). macOS uses Metal (shaders compiled at start-up), Windows
+      # Direct3D 11 (WARP when the runner has no GPU), Linux Vulkan
+      # (lavapipe) under Xvfb.
+      - name: Smoke test (open the window, let the bots play, quit)
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          cargo build --release -p isles-gui
+          gui=target/release/tuple-isles-gui
+          if [ "$RUNNER_OS" = Linux ]; then
+            VK_ICD_FILENAMES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)
+            test -n "$VK_ICD_FILENAMES"
+            export VK_ICD_FILENAMES
+            xvfb-run -a -s "-screen 0 1600x1000x24" "$gui" --smoke
+          else
+            "$gui" --smoke
+          fi
 
   docs:
     name: Docs (rustdoc warnings denied)

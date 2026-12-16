@@ -9,6 +9,7 @@ use crate::action::{Event, Phase};
 use crate::board::{HarborKind, Island};
 use crate::domain::{Bundle, CardId, CharterKind, PlayerId, Resource, Terrain, cost};
 use crate::error::{GameError, Result};
+use crate::knowledge::Knowledge;
 use crate::rel::{boolean, get_bool, get_int, get_text, int, relation, row, text};
 use crate::rng::Rng;
 use crate::schema::{self, heading, names as n};
@@ -177,12 +178,21 @@ fn count(n: i64) -> Result<u32> {
     u32::try_from(n).map_err(|_| GameError::Corrupt(format!("{n} is not a count")))
 }
 
-/// Every player's hand and the bank, read together so transfers between
-/// them conserve cards by construction.
+/// Every player's hand, the bank and what the table knows about each hand,
+/// read together so transfers between them conserve cards by construction
+/// and keep the table's knowledge in step with every card that moves.
+///
+/// Every change to a hand goes through [`Ledger::pay`],
+/// [`Ledger::receive`], [`Ledger::transfer`] or [`Ledger::raid`], which
+/// update the hand's [`Knowledge`] with the proved kernel functions and
+/// then tighten it with the hand's new card count (public), so the `KNOWN`
+/// relvar is written in the same statement as `HAND` (see
+/// [`Game::commit`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ledger {
     pub hands: BTreeMap<PlayerId, Bundle>,
     pub bank: Bundle,
+    pub known: BTreeMap<PlayerId, Knowledge>,
 }
 
 impl Ledger {
@@ -196,45 +206,94 @@ impl Ledger {
             .ok_or_else(|| GameError::IllegalMove(format!("there is no player {p}")))
     }
 
-    /// Player `p` pays `b` to the bank.
-    pub fn pay(&mut self, p: PlayerId, b: &Bundle) -> Result<()> {
-        let hand = self.hand_mut(p)?;
-        let rest = hand.checked_sub(b).ok_or(GameError::CannotAfford {
+    /// Updates what the table knows of `p`'s hand with `update`, then
+    /// tightens it with the hand's card count (which everyone can see).
+    fn learn(&mut self, p: PlayerId, update: impl FnOnce(&mut Knowledge)) -> Result<()> {
+        let total = self.hand(p).total();
+        let known = self.known.get_mut(&p).ok_or_else(|| {
+            GameError::Corrupt(format!("the table knows nothing of player {p}'s hand"))
+        })?;
+        update(known);
+        *known = known.tightened(total);
+        Ok(())
+    }
+
+    /// `from` gives up `b`: the cards leave the hand.
+    fn take(&mut self, from: PlayerId, b: &Bundle) -> Result<()> {
+        let hand = self.hand_mut(from)?;
+        *hand = hand.checked_sub(b).ok_or(GameError::CannotAfford {
             need: *b,
             have: *hand,
         })?;
-        *hand = rest;
+        Ok(())
+    }
+
+    /// `to` is given `b`: the cards join the hand.
+    fn give(&mut self, to: PlayerId, b: &Bundle) -> Result<()> {
+        let hand = self.hand_mut(to)?;
+        *hand = hand
+            .checked_add(b)
+            .ok_or_else(|| GameError::Corrupt("hand overflow".to_string()))?;
+        Ok(())
+    }
+
+    /// Player `p` pays `b` to the bank, in public.
+    pub fn pay(&mut self, p: PlayerId, b: &Bundle) -> Result<()> {
+        self.take(p, b)?;
         self.bank = self
             .bank
             .checked_add(b)
             .ok_or_else(|| GameError::Corrupt("bank overflow".to_string()))?;
-        Ok(())
+        self.learn(p, |k| k.lose(b))
     }
 
-    /// The bank pays `b` to player `p`.
+    /// The bank pays `b` to player `p`, in public.
     pub fn receive(&mut self, p: PlayerId, b: &Bundle) -> Result<()> {
         let bank = self.bank.checked_sub(b).ok_or(GameError::BankShort(*b))?;
-        let hand = self.hand_mut(p)?;
-        *hand = hand
-            .checked_add(b)
-            .ok_or_else(|| GameError::Corrupt("hand overflow".to_string()))?;
+        self.give(p, b)?;
         self.bank = bank;
-        Ok(())
+        self.learn(p, |k| k.gain(b))
     }
 
-    /// `from` gives `b` to `to`.
+    /// `from` gives `b` to `to`, in public.
     pub fn transfer(&mut self, from: PlayerId, to: PlayerId, b: &Bundle) -> Result<()> {
-        let giver = self.hand_mut(from)?;
-        let rest = giver.checked_sub(b).ok_or(GameError::CannotAfford {
-            need: *b,
-            have: *giver,
-        })?;
-        *giver = rest;
-        let taker = self.hand_mut(to)?;
-        *taker = taker
-            .checked_add(b)
-            .ok_or_else(|| GameError::Corrupt("hand overflow".to_string()))?;
-        Ok(())
+        self.take(from, b)?;
+        self.give(to, b)?;
+        self.learn(from, |k| k.lose(b))?;
+        self.learn(to, |k| k.gain(b))
+    }
+
+    /// `from` gives one card of `r` to `to` without the table seeing which
+    /// resource it is (a storm raid): their knowledge only blurs.
+    pub fn raid(&mut self, from: PlayerId, to: PlayerId, r: Resource) -> Result<()> {
+        let card = Bundle::of(r, 1);
+        self.take(from, &card)?;
+        self.give(to, &card)?;
+        self.learn(from, Knowledge::lose_unseen)?;
+        self.learn(to, Knowledge::gain_unseen)
+    }
+
+    /// The table learns that `p` holds exactly `amount` of `r` (after a
+    /// decree, none). The rules must make it true; if the hand disagrees
+    /// the state is corrupt, and nothing about the hand is said.
+    pub fn reveal(&mut self, p: PlayerId, r: Resource, amount: u32) -> Result<()> {
+        if self.hand(p)[r] != amount {
+            return Err(GameError::Corrupt(format!(
+                "a reveal of player {p}'s {r} does not match the hand"
+            )));
+        }
+        self.learn(p, |k| k.reveal(r, amount))
+    }
+
+    /// The table sees that `p` holds at least `b` (they offered it).
+    pub fn shows(&mut self, p: PlayerId, b: &Bundle) -> Result<()> {
+        if !self.hand(p).covers(b) {
+            return Err(GameError::CannotAfford {
+                need: *b,
+                have: self.hand(p),
+            });
+        }
+        self.learn(p, |k| k.holds_at_least(b))
     }
 
     fn hand_relation(&self) -> Result<Relation> {
@@ -249,6 +308,10 @@ impl Ledger {
             }
         }
         relation(heading(n::HAND), tuples)
+    }
+
+    fn known_relation(&self) -> Result<Relation> {
+        schema::knowledge_relation(&self.known)
     }
 
     fn bank_relation(&self) -> Result<Relation> {
@@ -445,7 +508,7 @@ impl<E: StorageEngine> Game<E> {
         Ok(out)
     }
 
-    /// Reads every hand and the bank.
+    /// Reads every hand, the bank and what the table knows of the hands.
     pub(crate) fn ledger(&self) -> Result<Ledger> {
         let mut hands: BTreeMap<PlayerId, Bundle> = BTreeMap::new();
         for t in self.rel(n::HAND)?.tuples() {
@@ -454,7 +517,45 @@ impl<E: StorageEngine> Game<E> {
             hands.entry(p).or_default()[r] += crate::rel::get_count(t, "amount")?;
         }
         let bank = schema::bundle_from(&self.rel(n::BANK)?)?;
-        Ok(Ledger { hands, bank })
+        Ok(Ledger {
+            hands,
+            bank,
+            known: self.knowledge()?,
+        })
+    }
+
+    /// What the whole table knows about every player's hand: for each
+    /// resource, the hand holds between [`Knowledge::low`] and
+    /// [`Knowledge::high`] cards of it. Built from public moves only (see
+    /// ADR 0007), so any interface may show it to anyone.
+    ///
+    /// # Errors
+    ///
+    /// [`GameError::Corrupt`] if the stored knowledge is malformed.
+    pub fn knowledge(&self) -> Result<BTreeMap<PlayerId, Knowledge>> {
+        let mut known: BTreeMap<PlayerId, Knowledge> = BTreeMap::new();
+        for t in self.rel(n::KNOWN)?.tuples() {
+            let p = PlayerId(get_int(t, "player_id")?);
+            let r = crate::queries::resource_named(get_text(t, "resource")?)?;
+            let k = known.entry(p).or_default();
+            k.low[r] = crate::rel::get_count(t, "low")?;
+            k.high[r] = crate::rel::get_count(t, "high")?;
+        }
+        Ok(known)
+    }
+
+    /// What the whole table knows about player `p`'s hand (see
+    /// [`Game::knowledge`]).
+    ///
+    /// # Errors
+    ///
+    /// [`GameError::IllegalMove`] if there is no player `p`;
+    /// [`GameError::Corrupt`] if the stored knowledge is malformed.
+    pub fn known(&self, p: PlayerId) -> Result<Knowledge> {
+        self.knowledge()?
+            .get(&p)
+            .copied()
+            .ok_or_else(|| GameError::IllegalMove(format!("there is no player {p}")))
     }
 
     /// The cards in player `p`'s hand.
@@ -491,12 +592,14 @@ impl<E: StorageEngine> Game<E> {
         Ok(lines.into_iter().skip(skip).map(|(_, l)| l).collect())
     }
 
-    /// Writes `changes` as one statement: every assignment, the hands and
-    /// bank if they changed, the turn state and a log line per event.
+    /// Writes `changes` as one statement: every assignment, the hands, bank
+    /// and the table's knowledge of the hands if they changed, the turn
+    /// state and a log line per event.
     pub(crate) fn commit(&mut self, mut changes: Changes) -> Result<Vec<Event>> {
         if let Some(ledger) = changes.ledger.take() {
             changes.replace(n::HAND, ledger.hand_relation()?);
             changes.replace(n::BANK, ledger.bank_relation()?);
+            changes.replace(n::KNOWN, ledger.known_relation()?);
         }
         let turn = i64::from(changes.state.turn);
         for e in &changes.events {
@@ -647,11 +750,17 @@ fn initial_state(island: &Island, config: &Config) -> Result<Vec<(&'static str, 
             })
             .collect::<Result<_>>()?,
     )?;
+    // Everyone starts with no cards, and everyone can see that.
     let ledger = Ledger {
         hands: seats.iter().map(|&p| (p, Bundle::EMPTY)).collect(),
         bank: Bundle([cost::BANK_PER_RESOURCE; 5]),
+        known: seats
+            .iter()
+            .map(|&p| (p, Knowledge::exact(Bundle::EMPTY)))
+            .collect(),
     };
     out.push((n::HAND, ledger.hand_relation()?));
+    out.push((n::KNOWN, ledger.known_relation()?));
     out.push((n::BANK, ledger.bank_relation()?));
     let mut put = |name: &'static str, tuples: Vec<Tuple>| -> Result<()> {
         out.push((name, relation(heading(name), tuples)?));
@@ -701,6 +810,7 @@ fn initial_state(island: &Island, config: &Config) -> Result<Vec<(&'static str, 
         n::OFFER,
         n::OFFER_LINE,
         n::OFFERED,
+        n::DECLINED,
     ] {
         put(name, Vec::new())?;
     }
@@ -777,6 +887,10 @@ mod tests {
                 .into_iter()
                 .collect(),
             bank: Bundle([19; 5]),
+            known: [PlayerId(0), PlayerId(1)]
+                .into_iter()
+                .map(|p| (p, Knowledge::exact(Bundle::EMPTY)))
+                .collect(),
         };
         let b = Bundle::of(Resource::Clay, 3);
         l.receive(PlayerId(0), &b).unwrap();

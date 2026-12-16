@@ -751,6 +751,25 @@ fn held(t: &Table<InMemoryEngine>, p: PlayerId) -> Resource {
     Resource::ALL.into_iter().find(|r| hand[*r] > 0).unwrap()
 }
 
+/// A one-for-one the current player may offer `with`: a card they hold
+/// for one the table does not know `with` to lack (the picker refuses to
+/// send an offer the partner surely cannot pay).
+fn payable(t: &Table<InMemoryEngine>, with: PlayerId) -> (Resource, Resource) {
+    let s = t.snapshot().unwrap();
+    let trading = s.trading.unwrap();
+    let known = trading.partner(with).unwrap().known;
+    Resource::ALL
+        .into_iter()
+        .filter(|g| trading.hand[*g] > 0)
+        .find_map(|give| {
+            Resource::ALL
+                .into_iter()
+                .find(|r| *r != give && known.high[*r] > 0)
+                .map(|get| (give, get))
+        })
+        .unwrap()
+}
+
 #[test]
 fn a_human_builds_an_offer_in_the_panel_and_a_bot_answers_it() {
     let mut t = solo(21);
@@ -761,7 +780,7 @@ fn a_human_builds_an_offer_in_the_panel_and_a_bot_answers_it() {
     let trading = s.trading.clone().unwrap();
     assert_eq!(trading.player, YOU);
     assert_eq!(trading.left(), 3);
-    let partners: Vec<PlayerId> = trading.partners.iter().map(|p| p.0).collect();
+    let partners: Vec<PlayerId> = trading.partners.iter().map(|p| p.player).collect();
     assert_eq!(partners, [PlayerId(1), wren]);
     assert!(s.hint.contains("offer a player a trade"), "{}", s.hint);
     assert_eq!(shortcut("t", &s), Some(Command::ToggleOffer));
@@ -859,8 +878,7 @@ fn three_offers_a_turn_then_the_control_says_why_not() {
     let turn = t.game().turn_state().unwrap().turn;
     for made in 0..3 {
         assert_eq!(t.snapshot().unwrap().trading.unwrap().made, made);
-        let give = held(&t, YOU);
-        let get = Resource::ALL.into_iter().find(|r| *r != give).unwrap();
+        let (give, get) = payable(&t, rook);
         draft(&mut t, rook, &Bundle::of(give, 1), &Bundle::of(get, 1));
         t.command(Command::OfferSend).unwrap();
         assert_eq!(t.game().turn_state().unwrap().phase, Phase::Offer);
@@ -944,6 +962,30 @@ fn a_refused_offer_is_explained_and_the_draft_kept() {
     assert_eq!(t.game().turn_state().unwrap().phase, Phase::Main);
 }
 
+/// Sends the offer in the picker. One the table knows the partner cannot
+/// pay is not sent, the picker says why, and it is then made as a move all
+/// the same (the rules allow it: only an acceptance needs the cards).
+fn send_even_if_unpayable(t: &mut Table<InMemoryEngine>, partner: &str) {
+    t.command(Command::OfferSend).unwrap();
+    if t.game().turn_state().unwrap().phase != Phase::Main {
+        return;
+    }
+    let d = t.snapshot().unwrap().picks.offer.unwrap();
+    let (r, k) = d.get.iter().next().unwrap();
+    assert_eq!(
+        t.snapshot().unwrap().status,
+        Some(format!(
+            "{partner} cannot pay {k} {r}: the table knows they hold no {r}."
+        ))
+    );
+    t.command(Command::Play(Action::OfferTrade {
+        with: d.with,
+        give: d.give,
+        get: d.get,
+    }))
+    .unwrap();
+}
+
 #[test]
 fn an_offer_between_humans_hands_the_keyboard_over_and_back() {
     let mut found = false;
@@ -976,7 +1018,7 @@ fn an_offer_between_humans_hands_the_keyboard_over_and_back() {
             continue;
         };
         draft(&mut t, other, &Bundle::of(give, 1), &Bundle::of(none, 1));
-        t.command(Command::OfferSend).unwrap();
+        send_even_if_unpayable(&mut t, their_name);
         // The keyboard goes to the responder; nothing private is shown first.
         assert_eq!(t.screen().unwrap(), Screen::Handover(other));
         let s = t.snapshot().unwrap();

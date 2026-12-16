@@ -6,14 +6,17 @@
 //! `crates/isles/src/kernel.rs`, so a change to the code that breaks a
 //! proved property fails here even before `cargo xtask verus` runs. The
 //! ledger model's conservation proof rests on `Bundle::checked_sub` and
-//! `Bundle::checked_add`, whose contracts are checked at the end.
+//! `Bundle::checked_add`, whose contracts are checked after it, and the
+//! public card knowledge functions (ADR 0007) close the file: each is
+//! checked against its definition and its soundness lemma.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use isles::Bundle;
 use isles::kernel::{
-    allot, award_claimant, below, die_face, discard_count, holder_keeps, setup_seat, splitmix64,
-    trade_rate, victory_points,
+    allot, award_claimant, below, die_face, discard_count, hidden_gain, hidden_loss, holder_keeps,
+    known_at_least, known_gain, known_loss, revealed, setup_seat, splitmix64, tighten, trade_rate,
+    victory_points,
 };
 use proptest::prelude::*;
 
@@ -335,4 +338,162 @@ proptest! {
             prop_assert_eq!(rest.checked_add(&b), Some(hand));
         }
     }
+}
+
+// ---- public card knowledge -----------------------------------------------------------
+
+/// `sat_add` in the Verus file.
+const fn sat_add(a: u32, b: u32) -> u32 {
+    a.saturating_add(b)
+}
+
+/// `sat_sub` in the Verus file.
+const fn sat_sub(a: u32, b: u32) -> u32 {
+    a.saturating_sub(b)
+}
+
+/// `sum5` in the Verus file, without overflow.
+fn sum5(a: [u32; 5]) -> i64 {
+    a.iter().map(|&x| i64::from(x)).sum()
+}
+
+/// `tight_low` in the Verus file.
+fn tight_low(lows: [u32; 5], highs: [u32; 5], total: u32, r: usize) -> i64 {
+    let floor = i64::from(total) - (sum5(highs) - i64::from(highs[r]));
+    floor.max(i64::from(lows[r]))
+}
+
+/// `tight_high` in the Verus file.
+fn tight_high(lows: [u32; 5], highs: [u32; 5], total: u32, r: usize) -> i64 {
+    let room = i64::from(total) - (sum5(lows) - i64::from(lows[r]));
+    if room < 0 {
+        0
+    } else {
+        room.min(i64::from(highs[r]))
+    }
+}
+
+/// Small amounts (cards in a hand) or any `u32`.
+fn amount() -> impl Strategy<Value = u32> {
+    prop_oneof![0u32..25, any::<u32>()]
+}
+
+/// A hand, with bounds around it: `lows <= hand <= highs`.
+fn bounded_hand() -> impl Strategy<Value = ([u32; 5], [u32; 5], [u32; 5])> {
+    (
+        prop::array::uniform5(0u32..20),
+        prop::array::uniform5(0u32..20),
+        prop::array::uniform5(0u32..20),
+    )
+        .prop_map(|(hand, below, above)| {
+            let lows = std::array::from_fn(|r| hand[r] - below[r].min(hand[r]));
+            let highs = std::array::from_fn(|r| hand[r] + above[r]);
+            (lows, highs, hand)
+        })
+}
+
+fn within(lows: [u32; 5], highs: [u32; 5], hand: [u32; 5]) -> bool {
+    (0..5).all(|r| lows[r] <= hand[r] && hand[r] <= highs[r])
+}
+
+proptest! {
+    #[test]
+    fn known_gain_meets_its_spec_and_is_sound(low in amount(), high in amount(), k in amount(), amount in amount()) {
+        prop_assert_eq!(known_gain(low, high, k), (sat_add(low, k), sat_add(high, k)));
+        if low <= amount && amount <= high && amount.checked_add(k).is_some() {
+            let (lo, hi) = known_gain(low, high, k);
+            prop_assert!(lo <= amount + k && amount + k <= hi);
+        }
+    }
+
+    #[test]
+    fn known_loss_meets_its_spec_and_is_sound(low in amount(), high in amount(), k in amount(), amount in amount()) {
+        prop_assert_eq!(known_loss(low, high, k), (sat_sub(low, k), sat_sub(high, k)));
+        if low <= amount && amount <= high && k <= amount {
+            let (lo, hi) = known_loss(low, high, k);
+            prop_assert!(lo <= amount - k && amount - k <= hi);
+        }
+    }
+
+    #[test]
+    fn known_at_least_meets_its_spec_and_is_sound(low in amount(), high in amount(), k in amount(), amount in amount()) {
+        prop_assert_eq!(known_at_least(low, high, k), (if k > low { k } else { low }, high));
+        if low <= amount && amount <= high && k <= amount {
+            let (lo, hi) = known_at_least(low, high, k);
+            prop_assert!(lo <= amount && amount <= hi);
+        }
+    }
+
+    #[test]
+    fn revealed_meets_its_spec_and_is_sound(amount in amount()) {
+        let (lo, hi) = revealed(amount);
+        prop_assert_eq!((lo, hi), (amount, amount));
+        prop_assert!(lo <= amount && amount <= hi);
+    }
+
+    #[test]
+    fn hidden_loss_meets_its_spec_and_is_sound((lows, highs, hand) in bounded_hand(), lost in 0usize..5) {
+        let result = hidden_loss(lows);
+        for r in 0..5 {
+            prop_assert_eq!(result[r], sat_sub(lows[r], 1));
+        }
+        if hand[lost] > 0 {
+            let mut after = hand;
+            after[lost] -= 1;
+            prop_assert!(within(result, highs, after));
+        }
+    }
+
+    #[test]
+    fn hidden_gain_meets_its_spec_and_is_sound((lows, highs, hand) in bounded_hand(), gained in 0usize..5) {
+        let result = hidden_gain(highs);
+        for r in 0..5 {
+            prop_assert_eq!(result[r], sat_add(highs[r], 1));
+        }
+        let mut after = hand;
+        after[gained] += 1;
+        prop_assert!(within(lows, result, after));
+    }
+
+    #[test]
+    fn tighten_meets_its_spec(lows in prop::array::uniform5(amount()), highs in prop::array::uniform5(amount()), total in amount()) {
+        let (new_lows, new_highs) = tighten(lows, highs, total);
+        for r in 0..5 {
+            prop_assert_eq!(i64::from(new_lows[r]), tight_low(lows, highs, total, r));
+            prop_assert_eq!(i64::from(new_highs[r]), tight_high(lows, highs, total, r));
+        }
+    }
+
+    /// `lemma_tighten_sound`: every hand within the bounds that adds up to
+    /// the total stays within the tightened bounds, which are never looser
+    /// and never cross.
+    #[test]
+    fn tighten_is_sound((lows, highs, hand) in bounded_hand()) {
+        let total = hand.iter().sum();
+        let (new_lows, new_highs) = tighten(lows, highs, total);
+        prop_assert!(within(new_lows, new_highs, hand));
+        for r in 0..5 {
+            prop_assert!(lows[r] <= new_lows[r]);
+            prop_assert!(new_highs[r] <= highs[r]);
+            prop_assert!(new_lows[r] <= new_highs[r]);
+        }
+    }
+}
+
+#[test]
+fn tighten_uses_the_total() {
+    // Six cards, five of which are surely timber and clay: at most one of
+    // anything else, and the timber and clay highs shrink to what is left.
+    let lows = [3, 2, 0, 0, 0];
+    let highs = [6, 6, 6, 6, 6];
+    let (new_lows, new_highs) = tighten(lows, highs, 6);
+    assert_eq!(new_lows, [3, 2, 0, 0, 0]);
+    assert_eq!(new_highs, [4, 3, 1, 1, 1]);
+    // An empty hand is known exactly.
+    assert_eq!(tighten([0; 5], [9; 5], 0), ([0; 5], [0; 5]));
+    // Highs that add up to the total are exact.
+    assert_eq!(
+        tighten([0; 5], [1, 2, 0, 0, 1], 4),
+        ([1, 2, 0, 0, 1], [1, 2, 0, 0, 1])
+    );
 }
