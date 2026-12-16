@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use isles::rel::{get_int, get_text};
 use isles::schema::names as n;
 use isles::{
-    Award, BuildingKind, Bundle, CharterKind, EdgeId, Game, PlayerId, PlayerInfo, Resource, Score,
-    SeatKind, Terrain, TileId, VertexId, cost,
+    Award, BuildingKind, Bundle, CharterKind, EdgeId, Game, Knowledge, PlayerId, PlayerInfo,
+    Resource, Score, SeatKind, Terrain, TileId, VertexId, cost,
 };
 use relvar::{Relation, ScalarValue, StorageEngine};
 
@@ -325,6 +325,32 @@ pub fn bundle(b: &Bundle, style: Style) -> String {
         .map(|(r, k)| style.paint(&format!("{k} {r}"), resource_color(r)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// What the table knows of one hand, e.g. "2-3 timber, 1 clay, 0-1 salt".
+///
+/// Lists each resource the hand may hold with its bounds (a single number
+/// when the table knows it exactly), or "no cards" when it surely holds none.
+#[must_use]
+pub fn knowledge(k: &Knowledge, style: Style) -> String {
+    let parts: Vec<String> = Resource::ALL
+        .into_iter()
+        .filter(|&r| k.high[r] > 0)
+        .map(|r| {
+            let (low, high) = k.bounds(r);
+            let range = if low == high {
+                format!("{low} {r}")
+            } else {
+                format!("{low}-{high} {r}")
+            };
+            style.paint(&range, resource_color(r))
+        })
+        .collect();
+    if parts.is_empty() {
+        "no cards".to_string()
+    } else {
+        parts.join(", ")
+    }
 }
 
 /// One line describing an event, with player names and a coloured bullet.
@@ -1038,6 +1064,8 @@ pub struct Standing {
     pub phase: String,
     /// Whose turn it is.
     pub current: PlayerId,
+    /// What the whole table knows of each hand (public information).
+    pub known: BTreeMap<PlayerId, Knowledge>,
 }
 
 /// The score table. `viewer` sees their own hidden monuments; with
@@ -1101,6 +1129,20 @@ pub fn scores(
         out,
         "  (+ = may hold hidden monuments; * = includes monuments)"
     );
+    if !standing.known.is_empty() {
+        let _ = writeln!(
+            out,
+            "  What the table knows of each hand (from public moves):"
+        );
+        for (p, k) in &standing.known {
+            let _ = writeln!(
+                out,
+                "    {}: {}",
+                cast.painted(*p, style),
+                knowledge(k, style)
+            );
+        }
+    }
     for award in Award::ALL {
         let holder = standing
             .awards
@@ -1602,7 +1644,49 @@ mod tests {
             turn: 3,
             phase: "main".to_string(),
             current: PlayerId(0),
+            known: BTreeMap::from([
+                (
+                    PlayerId(0),
+                    Knowledge {
+                        low: Bundle::of(Resource::Clay, 1),
+                        high: Bundle::from_pairs(&[(Resource::Clay, 2), (Resource::Salt, 1)]),
+                    },
+                ),
+                (PlayerId(1), Knowledge::exact(Bundle::EMPTY)),
+            ]),
         }
+    }
+
+    #[test]
+    fn knowledge_shows_ranges_and_exact_counts() {
+        let k = Knowledge {
+            low: Bundle::from_pairs(&[(Resource::Timber, 2), (Resource::Clay, 1)]),
+            high: Bundle::from_pairs(&[
+                (Resource::Timber, 3),
+                (Resource::Clay, 1),
+                (Resource::Salt, 1),
+            ]),
+        };
+        assert_eq!(knowledge(&k, Style::PLAIN), "2-3 timber, 1 clay, 0-1 salt");
+        assert_eq!(
+            knowledge(&Knowledge::exact(Bundle::EMPTY), Style::PLAIN),
+            "no cards"
+        );
+    }
+
+    #[test]
+    fn scores_show_what_the_table_knows_of_each_hand() {
+        let g = game();
+        let text = scores(
+            &standing(&g),
+            &cast(&g),
+            Some(PlayerId(0)),
+            false,
+            Style::PLAIN,
+        );
+        assert!(text.contains("What the table knows of each hand"), "{text}");
+        assert!(text.contains("Ada: 1-2 clay, 0-1 salt"), "{text}");
+        assert!(text.contains("Rook: no cards"), "{text}");
     }
 
     #[test]

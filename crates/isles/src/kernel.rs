@@ -149,6 +149,99 @@ pub const fn setup_seat(players: u32, step: u32) -> u32 {
     }
 }
 
+// ---- public card knowledge (ADR 0007) -------------------------------------------
+//
+// What the whole table can deduce about one hand is, per resource, an
+// interval `[low, high]` that always contains the real amount. Each function
+// below updates the interval for one kind of public event, and each is
+// proved *sound*: if the amount was within the bounds before the event, it
+// is within the new bounds after.
+
+/// The bounds after a player openly gains `k` cards of a resource.
+///
+/// Proved sound: an amount within `[low, high]` that gains `k` is within
+/// the result.
+#[must_use]
+pub const fn known_gain(low: u32, high: u32, k: u32) -> (u32, u32) {
+    (low.saturating_add(k), high.saturating_add(k))
+}
+
+/// The bounds after a player openly gives up `k` cards of a resource.
+///
+/// Proved sound: a player only gives cards they hold (`k <= amount`), and
+/// the amount left is within the result.
+#[must_use]
+pub const fn known_loss(low: u32, high: u32, k: u32) -> (u32, u32) {
+    (low.saturating_sub(k), high.saturating_sub(k))
+}
+
+/// The bounds once the table sees that a player holds at least `k` cards of
+/// a resource (for example, because they offered them in a trade).
+///
+/// Proved sound for every amount of at least `k` within `[low, high]`.
+#[must_use]
+pub const fn known_at_least(low: u32, high: u32, k: u32) -> (u32, u32) {
+    (if k > low { k } else { low }, high)
+}
+
+/// The bounds once an amount is announced exactly.
+#[must_use]
+pub const fn revealed(amount: u32) -> (u32, u32) {
+    (amount, amount)
+}
+
+/// Every resource's low after a player loses one card whose resource the
+/// table does not see (a storm raid): each low drops by one (never below
+/// zero); the highs do not change.
+///
+/// Proved sound whichever card was lost.
+#[must_use]
+pub fn hidden_loss(lows: [u32; 5]) -> [u32; 5] {
+    lows.map(|low| low.saturating_sub(1))
+}
+
+/// Every resource's high after a player gains one card whose resource the
+/// table does not see (a storm raid): each high rises by one; the lows do
+/// not change.
+///
+/// Proved sound whichever card was gained.
+#[must_use]
+pub fn hidden_gain(highs: [u32; 5]) -> [u32; 5] {
+    highs.map(|high| high.saturating_add(1))
+}
+
+/// Narrows a hand's bounds with its public card count `total`.
+///
+/// For every resource `r`, in one pass over the bounds given:
+///
+/// - `high[r]` becomes at most `total` minus the other resources' lows;
+/// - `low[r]` becomes at least `total` minus the other resources' highs.
+///
+/// Proved sound (every hand within the bounds that holds `total` cards is
+/// within the result), never looser than the bounds given, and consistent:
+/// if any such hand exists, every new low is at most its new high.
+#[must_use]
+pub fn tighten(lows: [u32; 5], highs: [u32; 5], total: u32) -> ([u32; 5], [u32; 5]) {
+    let sum_low: u64 = lows.iter().map(|&l| u64::from(l)).sum();
+    let sum_high: u64 = highs.iter().map(|&h| u64::from(h)).sum();
+    let total = u64::from(total);
+    let mut new_lows = lows;
+    let mut new_highs = highs;
+    for r in 0..5 {
+        let room = total.saturating_sub(sum_low - u64::from(lows[r]));
+        if room < u64::from(highs[r]) {
+            // `room` is below a `u32`, so it fits one.
+            new_highs[r] = room as u32;
+        }
+        let floor = total.saturating_sub(sum_high - u64::from(highs[r]));
+        if floor > u64::from(lows[r]) {
+            // `floor` is at most `total`, a `u32`.
+            new_lows[r] = floor as u32;
+        }
+    }
+    (new_lows, new_highs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +320,21 @@ mod tests {
         assert_eq!(award_claimant(&[6, 7, 1], Some(0), 5), Some(1));
         // The holder falls below the minimum and others tie: nobody.
         assert_eq!(award_claimant(&[3, 5, 5], Some(0), 5), None);
+    }
+
+    #[test]
+    fn knowledge_moves() {
+        assert_eq!(known_gain(1, 3, 2), (3, 5));
+        assert_eq!(known_loss(1, 3, 2), (0, 1));
+        assert_eq!(known_at_least(1, 3, 2), (2, 3));
+        assert_eq!(known_at_least(2, 3, 1), (2, 3));
+        assert_eq!(revealed(4), (4, 4));
+        assert_eq!(hidden_loss([0, 1, 2, 0, 5]), [0, 0, 1, 0, 4]);
+        assert_eq!(hidden_gain([0, 1, 2, 0, 5]), [1, 2, 3, 1, 6]);
+        assert_eq!(
+            tighten([1, 0, 0, 0, 0], [3; 5], 1),
+            ([1, 0, 0, 0, 0], [1, 0, 0, 0, 0])
+        );
     }
 
     #[test]

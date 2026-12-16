@@ -31,6 +31,13 @@
 //! - The ledger: `pay`, `receive` and `transfer` keep `bank + hands` of every
 //!   resource constant, never underflow, succeed exactly when the payer can
 //!   cover the bundle, and leave the ledger unchanged when they fail.
+//! - Public card knowledge (ADR 0007): `known_gain`, `known_loss`,
+//!   `known_at_least`, `revealed`, `hidden_loss`, `hidden_gain` and
+//!   `tighten` are *sound*: if a hand's amount lies within `[low, high]`
+//!   before a move and the move happens, it lies within the new bounds
+//!   after (`lemma_*_sound`). `tighten` never loosens a bound, and after it
+//!   `low <= high` for every resource whenever some hand fits the bounds and
+//!   the public total.
 use vstd::prelude::*;
 
 verus! {
@@ -1143,6 +1150,353 @@ impl Ledger {
             }
         }
         true
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Public card knowledge: an interval [low, high] around every hand amount
+// ---------------------------------------------------------------------------
+
+/// `u32::saturating_add`.
+pub open spec fn sat_add(a: u32, b: u32) -> u32 {
+    if a + b > u32::MAX {
+        u32::MAX
+    } else {
+        (a + b) as u32
+    }
+}
+
+/// `u32::saturating_sub`.
+pub open spec fn sat_sub(a: u32, b: u32) -> u32 {
+    if a < b {
+        0
+    } else {
+        (a - b) as u32
+    }
+}
+
+/// `u32::saturating_add`, in code.
+fn saturating_add(a: u32, b: u32) -> (result: u32)
+    ensures
+        result == sat_add(a, b),
+{
+    if a > u32::MAX - b {
+        u32::MAX
+    } else {
+        a + b
+    }
+}
+
+/// `u32::saturating_sub`, in code.
+fn saturating_sub(a: u32, b: u32) -> (result: u32)
+    ensures
+        result == sat_sub(a, b),
+{
+    if a < b {
+        0
+    } else {
+        a - b
+    }
+}
+
+/// `kernel::known_gain`: the bounds after a player openly gains `k` cards
+/// of a resource.
+pub fn known_gain(low: u32, high: u32, k: u32) -> (result: (u32, u32))
+    ensures
+        result == (sat_add(low, k), sat_add(high, k)),
+{
+    (saturating_add(low, k), saturating_add(high, k))
+}
+
+/// Sound: an amount within the bounds, after gaining `k`, is within the
+/// new bounds.
+pub proof fn lemma_known_gain_sound(low: u32, high: u32, k: u32, amount: int)
+    requires
+        low <= amount <= high,
+        amount + k <= u32::MAX,
+    ensures
+        sat_add(low, k) <= amount + k <= sat_add(high, k),
+{
+}
+
+/// `kernel::known_loss`: the bounds after a player openly gives up `k`
+/// cards of a resource.
+pub fn known_loss(low: u32, high: u32, k: u32) -> (result: (u32, u32))
+    ensures
+        result == (sat_sub(low, k), sat_sub(high, k)),
+{
+    (saturating_sub(low, k), saturating_sub(high, k))
+}
+
+/// Sound: a player can only give up cards they hold (`k <= amount`), and
+/// what is left is within the new bounds.
+pub proof fn lemma_known_loss_sound(low: u32, high: u32, k: u32, amount: int)
+    requires
+        low <= amount <= high,
+        k <= amount,
+    ensures
+        sat_sub(low, k) <= amount - k <= sat_sub(high, k),
+{
+}
+
+/// `kernel::known_at_least`: the bounds once the table sees that a player
+/// holds at least `k` cards of a resource (they offered them).
+pub fn known_at_least(low: u32, high: u32, k: u32) -> (result: (u32, u32))
+    ensures
+        result == (if k > low { k } else { low }, high),
+{
+    (if k > low { k } else { low }, high)
+}
+
+/// Sound: an amount of at least `k` within the bounds is within the new
+/// bounds.
+pub proof fn lemma_known_at_least_sound(low: u32, high: u32, k: u32, amount: int)
+    requires
+        low <= amount <= high,
+        k <= amount,
+    ensures
+        (if k > low { k } else { low }) <= amount <= high,
+{
+}
+
+/// `kernel::revealed`: the bounds once an amount is announced exactly.
+pub fn revealed(amount: u32) -> (result: (u32, u32))
+    ensures
+        result == (amount, amount),
+{
+    (amount, amount)
+}
+
+/// Sound: the announced amount is within `[amount, amount]`.
+pub proof fn lemma_revealed_sound(amount: u32)
+    ensures
+        revealed_spec(amount).0 <= amount <= revealed_spec(amount).1,
+{
+}
+
+/// `kernel::revealed`, as a specification.
+pub open spec fn revealed_spec(amount: u32) -> (u32, u32) {
+    (amount, amount)
+}
+
+/// Every amount lies within its bounds.
+pub open spec fn within(lows: [u32; 5], highs: [u32; 5], amounts: [u32; 5]) -> bool {
+    forall|r: int| 0 <= r < 5 ==> lows@[r] <= #[trigger] amounts@[r] <= highs@[r]
+}
+
+/// `after` is `before` with one card of resource `r` taken away.
+pub open spec fn one_less(before: [u32; 5], after: [u32; 5], r: int) -> bool {
+    &&& 0 <= r < 5
+    &&& after@[r] + 1 == before@[r]
+    &&& forall|s: int| 0 <= s < 5 && s != r ==> #[trigger] after@[s] == before@[s]
+}
+
+/// `kernel::hidden_loss`: the lows after a player loses one card whose
+/// resource the table does not see (a storm raid takes it).
+pub fn hidden_loss(lows: [u32; 5]) -> (result: [u32; 5])
+    ensures
+        forall|r: int| 0 <= r < 5 ==> #[trigger] result@[r] == sat_sub(lows@[r], 1),
+{
+    let mut out: [u32; 5] = lows;
+    let mut i: usize = 0;
+    while i < 5
+        invariant
+            i <= 5,
+            forall|r: int| 0 <= r < i ==> #[trigger] out@[r] == sat_sub(lows@[r], 1),
+        decreases 5 - i,
+    {
+        out[i] = saturating_sub(lows[i], 1);
+        i = i + 1;
+    }
+    out
+}
+
+/// Sound: whichever card was lost, the hand after is within the new lows
+/// and the old highs.
+pub proof fn lemma_hidden_loss_sound(
+    lows: [u32; 5],
+    highs: [u32; 5],
+    before: [u32; 5],
+    after: [u32; 5],
+    lost: int,
+)
+    requires
+        within(lows, highs, before),
+        one_less(before, after, lost),
+    ensures
+        forall|r: int| 0 <= r < 5 ==> sat_sub(lows@[r], 1) <= #[trigger] after@[r] <= highs@[r],
+{
+    assert forall|r: int| 0 <= r < 5 implies sat_sub(lows@[r], 1) <= #[trigger] after@[r]
+        <= highs@[r] by {
+        assert(lows@[r] <= before@[r] <= highs@[r]);
+    }
+}
+
+/// `kernel::hidden_gain`: the highs after a player gains one card whose
+/// resource the table does not see (a storm raid gives it).
+pub fn hidden_gain(highs: [u32; 5]) -> (result: [u32; 5])
+    ensures
+        forall|r: int| 0 <= r < 5 ==> #[trigger] result@[r] == sat_add(highs@[r], 1),
+{
+    let mut out: [u32; 5] = highs;
+    let mut i: usize = 0;
+    while i < 5
+        invariant
+            i <= 5,
+            forall|r: int| 0 <= r < i ==> #[trigger] out@[r] == sat_add(highs@[r], 1),
+        decreases 5 - i,
+    {
+        out[i] = saturating_add(highs[i], 1);
+        i = i + 1;
+    }
+    out
+}
+
+/// Sound: whichever card was gained, the hand after is within the old lows
+/// and the new highs.
+pub proof fn lemma_hidden_gain_sound(
+    lows: [u32; 5],
+    highs: [u32; 5],
+    before: [u32; 5],
+    after: [u32; 5],
+    gained: int,
+)
+    requires
+        within(lows, highs, before),
+        one_less(after, before, gained),
+    ensures
+        forall|r: int| 0 <= r < 5 ==> lows@[r] <= #[trigger] after@[r] <= sat_add(highs@[r], 1),
+{
+    assert forall|r: int| 0 <= r < 5 implies lows@[r] <= #[trigger] after@[r] <= sat_add(
+        highs@[r],
+        1,
+    ) by {
+        assert(lows@[r] <= before@[r] <= highs@[r]);
+    }
+}
+
+/// The sum of a five-resource array.
+pub open spec fn sum5(a: [u32; 5]) -> int {
+    a@[0] + a@[1] + a@[2] + a@[3] + a@[4]
+}
+
+/// `kernel::tighten`'s new low for resource `r`: at least what the public
+/// total leaves when every other resource is at its high.
+pub open spec fn tight_low(lows: [u32; 5], highs: [u32; 5], total: u32, r: int) -> int {
+    let floor = total - (sum5(highs) - highs@[r]);
+    if floor > lows@[r] {
+        floor
+    } else {
+        lows@[r] as int
+    }
+}
+
+/// `kernel::tighten`'s new high for resource `r`: at most what the public
+/// total leaves when every other resource is at its low.
+pub open spec fn tight_high(lows: [u32; 5], highs: [u32; 5], total: u32, r: int) -> int {
+    let room = total - (sum5(lows) - lows@[r]);
+    if room < 0 {
+        0
+    } else if room < highs@[r] {
+        room
+    } else {
+        highs@[r] as int
+    }
+}
+
+/// `kernel::tighten`: narrows every resource's bounds with the public total
+/// of the hand.
+pub fn tighten(lows: [u32; 5], highs: [u32; 5], total: u32) -> (result: ([u32; 5], [u32; 5]))
+    ensures
+        forall|r: int|
+            0 <= r < 5 ==> #[trigger] result.0@[r] == tight_low(lows, highs, total, r)
+                && result.1@[r] == tight_high(lows, highs, total, r),
+{
+    let sum_low: u64 = lows[0] as u64 + lows[1] as u64 + lows[2] as u64 + lows[3] as u64
+        + lows[4] as u64;
+    let sum_high: u64 = highs[0] as u64 + highs[1] as u64 + highs[2] as u64 + highs[3] as u64
+        + highs[4] as u64;
+    let mut new_lows: [u32; 5] = lows;
+    let mut new_highs: [u32; 5] = highs;
+    let mut i: usize = 0;
+    while i < 5
+        invariant
+            i <= 5,
+            sum_low == sum5(lows),
+            sum_high == sum5(highs),
+            forall|r: int|
+                0 <= r < i ==> #[trigger] new_lows@[r] == tight_low(lows, highs, total, r)
+                    && new_highs@[r] == tight_high(lows, highs, total, r),
+        decreases 5 - i,
+    {
+        proof {
+            assert(0 <= i < 5);
+            assert(lows@[i as int] <= sum_low);
+            assert(highs@[i as int] <= sum_high);
+        }
+        let others_low = sum_low - lows[i] as u64;
+        let room: u64 = if total as u64 > others_low {
+            total as u64 - others_low
+        } else {
+            0
+        };
+        new_highs[i] = if room < highs[i] as u64 {
+            room as u32
+        } else {
+            highs[i]
+        };
+        let others_high = sum_high - highs[i] as u64;
+        let floor: u64 = if total as u64 > others_high {
+            total as u64 - others_high
+        } else {
+            0
+        };
+        new_lows[i] = if floor > lows[i] as u64 {
+            floor as u32
+        } else {
+            lows[i]
+        };
+        proof {
+            assert(new_lows@[i as int] == tight_low(lows, highs, total, i as int));
+            assert(new_highs@[i as int] == tight_high(lows, highs, total, i as int));
+        }
+        i = i + 1;
+    }
+    (new_lows, new_highs)
+}
+
+/// Sound and consistent: for any hand within the bounds whose cards add up
+/// to the public total, every amount is within the tightened bounds, which
+/// are never looser than before; so a tightened low never exceeds its high.
+pub proof fn lemma_tighten_sound(
+    lows: [u32; 5],
+    highs: [u32; 5],
+    total: u32,
+    amounts: [u32; 5],
+    r: int,
+)
+    requires
+        within(lows, highs, amounts),
+        sum5(amounts) == total,
+        0 <= r < 5,
+    ensures
+        tight_low(lows, highs, total, r) <= amounts@[r] <= tight_high(lows, highs, total, r),
+        lows@[r] <= tight_low(lows, highs, total, r),
+        tight_high(lows, highs, total, r) <= highs@[r],
+        tight_low(lows, highs, total, r) <= tight_high(lows, highs, total, r),
+{
+    assert(lows@[0] <= amounts@[0] <= highs@[0]);
+    assert(lows@[1] <= amounts@[1] <= highs@[1]);
+    assert(lows@[2] <= amounts@[2] <= highs@[2]);
+    assert(lows@[3] <= amounts@[3] <= highs@[3]);
+    assert(lows@[4] <= amounts@[4] <= highs@[4]);
+    if r == 0 {
+    } else if r == 1 {
+    } else if r == 2 {
+    } else if r == 3 {
+    } else {
+        assert(r == 4);
     }
 }
 

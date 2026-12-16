@@ -6,7 +6,8 @@
 //! into [`Table::command`], and moves the bots on a timer so a human can
 //! follow them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::{
@@ -32,12 +33,29 @@ pub const PANEL_WIDTH: f32 = 480.0;
 /// How many log lines the panel shows.
 pub const LOG_SHOWN: usize = 22;
 
+/// Where each trade idea's row was last painted, by its index.
+/// Where the offer picker's parts were last painted, for tests and tooling:
+/// each trade idea's row and the *Send* row.
+#[derive(Clone, Default)]
+struct Marks {
+    ideas: Rc<RefCell<BTreeMap<usize, Bounds<Pixels>>>>,
+    send: Rc<RefCell<Option<Bounds<Pixels>>>>,
+}
+
+impl Marks {
+    fn clear(&self) {
+        self.ideas.borrow_mut().clear();
+        self.send.borrow_mut().take();
+    }
+}
+
 /// The game window's root view.
 pub struct IslesView<E: StorageEngine + 'static> {
     table: Table<E>,
     snapshot: Option<Snapshot>,
     hover: Option<Spot>,
     board: Rc<Cell<Option<Bounds<Pixels>>>>,
+    marks: Marks,
     bot_task: Option<Task<()>>,
     failure: Option<String>,
     overlay_hidden: bool,
@@ -58,6 +76,7 @@ impl<E: StorageEngine + 'static> IslesView<E> {
             snapshot: None,
             hover: None,
             board: Rc::new(Cell::new(None)),
+            marks: Marks::default(),
             bot_task: None,
             failure: None,
             overlay_hidden: false,
@@ -119,6 +138,20 @@ impl<E: StorageEngine + 'static> IslesView<E> {
             Spot::Hex(t) => layout.hex_centre(g, t)?,
         };
         Some(point(bounds.origin.x + px(p.x), bounds.origin.y + px(p.y)))
+    }
+
+    /// The middle of trade idea `i`'s row as last painted, in window pixels
+    /// (for tests and tooling), if the offer picker shows it.
+    #[must_use]
+    pub fn idea_position(&self, i: usize) -> Option<gpui::Point<Pixels>> {
+        self.marks.ideas.borrow().get(&i).map(Bounds::center)
+    }
+
+    /// The offer picker's *Send* row (the button and *Put away*) as last
+    /// painted, in window pixels (for tests and tooling), if it is shown.
+    #[must_use]
+    pub fn send_bounds(&self) -> Option<Bounds<Pixels>> {
+        *self.marks.send.borrow()
     }
 
     /// Reads the snapshot again, redraws and, if a bot is due, starts its timer.
@@ -547,7 +580,7 @@ impl<E: StorageEngine + 'static> IslesView<E> {
         prompt.child(dice)
     }
 
-    fn actions(s: &Snapshot, cx: &Context<Self>) -> Option<Div> {
+    fn actions(s: &Snapshot, rows: &Marks, cx: &Context<Self>) -> Option<Div> {
         s.actor?;
         let m = &s.moves;
         let picks = &s.picks;
@@ -570,6 +603,12 @@ impl<E: StorageEngine + 'static> IslesView<E> {
         if let Some(offer) = s.offer.filter(|_| m.accept || m.decline) {
             actions = actions.child(Self::answer(s, &offer, cx));
         }
+        // An open offer picker goes first, so its ideas, the offer and Send
+        // fit on the screen without scrolling the panel.
+        let picking = s.trading.as_ref().filter(|_| picks.offer.is_some());
+        if let Some(trading) = picking {
+            actions = actions.child(Self::offer_picker(s, trading, rows, cx));
+        }
         actions = actions
             .child(Self::main_row(s, cx))
             .children(Self::charters(s, cx));
@@ -582,8 +621,8 @@ impl<E: StorageEngine + 'static> IslesView<E> {
         if !m.bank.is_empty() || (s.phase == Phase::Main && s.hand.is_some()) {
             actions = actions.child(Self::bank(s, cx));
         }
-        if let Some(trading) = &s.trading {
-            actions = actions.child(Self::offer_picker(s, trading, cx));
+        if let Some(trading) = s.trading.as_ref().filter(|_| picking.is_none()) {
+            actions = actions.child(Self::offer_picker(s, trading, rows, cx));
         }
         if !m.discards.is_empty() {
             actions = actions.child(Self::discard(s, cx));
@@ -852,11 +891,16 @@ impl<E: StorageEngine + 'static> IslesView<E> {
 
     /// The button that opens the offer picker (or says why no offer may
     /// be made), and the picker itself.
-    fn offer_picker(s: &Snapshot, trading: &Trading, cx: &Context<Self>) -> Div {
+    fn offer_picker(s: &Snapshot, trading: &Trading, rows: &Marks, cx: &Context<Self>) -> Div {
         let blocked = trading.blocked();
         let note = blocked.clone().unwrap_or_else(|| {
+            let ideas = match trading.ideas.len() {
+                0 => String::new(),
+                1 => " · 1 trade idea".to_string(),
+                n => format!(" · {n} trade ideas"),
+            };
             format!(
-                "{} of {} offers left this turn",
+                "{} of {} offers left this turn{ideas}",
                 trading.left(),
                 isles::cost::OFFERS_PER_TURN
             )
@@ -882,28 +926,21 @@ impl<E: StorageEngine + 'static> IslesView<E> {
             );
         let mut picker = div().flex().flex_col().gap_1().child(toggle);
         if let Some(draft) = &s.picks.offer {
-            picker = picker.child(Self::offer_draft(s, trading, draft, cx));
+            picker = picker.child(Self::offer_draft(s, trading, draft, rows, cx));
         }
         picker
     }
 
-    /// The offer being built: whom to, what is given and asked, and Send.
-    fn offer_draft(s: &Snapshot, trading: &Trading, draft: &Draft, cx: &Context<Self>) -> Div {
-        let mut to = row().child(div().text_sm().text_color(rgb(palette::MUTED)).child("To:"));
-        for &(p, cards) in &trading.partners {
-            to = to.child(Self::button(
-                format!("offer-to-{p}"),
-                format!(
-                    "{} · {cards} card{}",
-                    s.name(p),
-                    if cards == 1 { "" } else { "s" }
-                ),
-                true,
-                draft.with == p,
-                Command::OfferTo(p),
-                cx,
-            ));
-        }
+    /// The offer being built: what it would do and Send, the trade
+    /// assistant's ideas, whom to ask (with what the table knows of their
+    /// hand), and what is given and asked.
+    fn offer_draft(
+        s: &Snapshot,
+        trading: &Trading,
+        draft: &Draft,
+        rows: &Marks,
+        cx: &Context<Self>,
+    ) -> Div {
         let mut grid = div().flex().flex_col().gap_1().child(
             row()
                 .text_xs()
@@ -934,27 +971,53 @@ impl<E: StorageEngine + 'static> IslesView<E> {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_sm().font_weight(FontWeight::BOLD).child(summary))
-            .child(
-                row()
-                    .child(Self::button(
-                        "offer-send",
-                        "Send the offer  [Enter]",
-                        ready.is_ok(),
-                        ready.is_ok(),
-                        Command::OfferSend,
-                        cx,
-                    ))
-                    .child(Self::button(
-                        "offer-cancel",
-                        "Put away",
-                        true,
-                        false,
-                        Command::ToggleOffer,
-                        cx,
-                    )),
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(summary));
+        for note in &s.offer_preview {
+            send = send.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette::tone(note.tone)))
+                    .child(note.text.clone()),
             );
-        if let Err(reason) = ready {
+        }
+        let cell = rows.send.clone();
+        let marker = canvas(
+            move |bounds, _, _| {
+                cell.borrow_mut().replace(bounds);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        send = send.child(
+            row()
+                .relative()
+                .child(marker)
+                .child(Self::button(
+                    "offer-send",
+                    "Send the offer  [Enter]",
+                    ready.is_ok(),
+                    ready.is_ok(),
+                    Command::OfferSend,
+                    cx,
+                ))
+                .child(Self::button(
+                    "offer-cancel",
+                    "Put away",
+                    true,
+                    false,
+                    Command::ToggleOffer,
+                    cx,
+                )),
+        );
+        // A reason the preview already gives (a partner who cannot pay) is
+        // not repeated under the button.
+        if let Some(reason) = ready
+            .err()
+            .filter(|r| !s.offer_preview.iter().any(|n| n.text == *r))
+        {
             send = send.child(
                 div()
                     .text_xs()
@@ -965,14 +1028,157 @@ impl<E: StorageEngine + 'static> IslesView<E> {
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2()
             .p_2()
             .rounded(px(6.0))
             .border_1()
             .border_color(rgb(palette::BUTTON))
-            .child(to)
-            .child(grid)
+            // The draft, its warnings and Send first, so they stay on the
+            // screen in the smallest window; the ideas that fill it below.
             .child(send)
+            .child(Self::trade_ideas(s, trading, draft, rows, cx))
+            .child(Self::partners(trading, draft, cx))
+            .child(grid)
+    }
+
+    /// The trade assistant's ideas: each fills the draft when clicked (or
+    /// with its number key, or Tab for the next one).
+    fn trade_ideas(
+        s: &Snapshot,
+        trading: &Trading,
+        draft: &Draft,
+        rows: &Marks,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut ideas = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(heading(trading.ideas_heading()));
+        if trading.ideas.is_empty() {
+            return ideas.child(div().text_sm().text_color(rgb(palette::MUTED)).child(
+                "No ideas now: no build is one or two cards away with cards to \
+                         spare, or nobody the table knows of may hold what it lacks.",
+            ));
+        }
+        let chosen = trading.idea_of(draft);
+        for (i, idea) in trading.ideas.iter().enumerate() {
+            let selected = chosen == Some(i);
+            let cell = rows.ideas.clone();
+            let marker = canvas(
+                move |bounds, _, _| {
+                    cell.borrow_mut().insert(i, bounds);
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full();
+            ideas = ideas.child(
+                div()
+                    .id(SharedString::from(format!("idea-{i}")))
+                    .relative()
+                    .child(marker)
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .items_start()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        palette::ACCENT
+                    } else {
+                        palette::BUTTON
+                    }))
+                    .bg(rgb(if selected {
+                        palette::BUTTON
+                    } else {
+                        palette::CARD
+                    }))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(palette::BUTTON_HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.command(Command::OfferIdea(i), cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .flex_none()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette::ACCENT))
+                            .child(format!("{}", i + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                row().gap_2().child(dot(idea.with)).child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(idea.terms(&s.name(idea.with))),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(if idea.welcome {
+                                        palette::MUTED
+                                    } else {
+                                        palette::ACCENT
+                                    }))
+                                    .child(idea.reason.clone()),
+                            ),
+                    ),
+            );
+        }
+        ideas
+    }
+
+    /// Whom to ask: each other player with their card count, what the
+    /// table knows of their hand, and whether they were asked this turn.
+    fn partners(trading: &Trading, draft: &Draft, cx: &Context<Self>) -> Div {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(heading("ASK  (what the whole table knows of each hand)"));
+        for p in &trading.partners {
+            let note = |text: String| {
+                div()
+                    .pl_2()
+                    .text_xs()
+                    .text_color(rgb(palette::MUTED))
+                    .child(text)
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(row().child(Self::button(
+                        format!("offer-to-{}", p.player),
+                        format!(
+                            "{} · {} card{}",
+                            p.name,
+                            p.cards,
+                            if p.cards == 1 { "" } else { "s" }
+                        ),
+                        true,
+                        draft.with == p.player,
+                        Command::OfferTo(p.player),
+                        cx,
+                    )))
+                    .child(note(p.knowledge_line()))
+                    .children(p.turn_line().map(note)),
+            );
+        }
+        list
     }
 
     /// `−`, the count and `+` for one resource on one side of an offer.
@@ -1547,7 +1753,8 @@ impl<E: StorageEngine + 'static> Render for IslesView<E> {
             .overflow_y_scroll()
             .child(Self::header(&s))
             .child(Self::prompt(&s));
-        if let Some(actions) = Self::actions(&s, cx) {
+        self.marks.clear();
+        if let Some(actions) = Self::actions(&s, &self.marks, cx) {
             panel = panel.child(actions);
         }
         panel = panel

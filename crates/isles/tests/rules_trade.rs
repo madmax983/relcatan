@@ -389,6 +389,38 @@ fn three_offers_a_turn_at_most() {
 }
 
 #[test]
+fn the_offers_declined_this_turn_are_recorded_until_it_ends() {
+    let mut game = Scenario::new(SEED, 3)
+        .hand(P0, b(&[(Resource::Timber, 5)]))
+        .hand(P1, b(&[(Resource::Grain, 3)]))
+        .hand(P2, b(&[(Resource::Grain, 3)]))
+        .build();
+    assert_eq!(game.offers_declined().unwrap(), vec![]);
+    ok(&mut game, P0, &offer(P1, t(1), g(1)));
+    // A pending offer is not declined yet.
+    assert_eq!(game.offers_declined().unwrap(), vec![]);
+    ok(&mut game, P1, &Action::DeclineTrade);
+    ok(&mut game, P0, &offer(P2, t(1), g(1)));
+    ok(&mut game, P2, &Action::AcceptTrade);
+    ok(&mut game, P0, &offer(P1, t(2), g(1)));
+    ok(&mut game, P1, &Action::DeclineTrade);
+    // Only the declined ones, in the order they were made.
+    let declined = |game: &G| -> Vec<(PlayerId, Bundle, Bundle)> {
+        game.offers_declined()
+            .unwrap()
+            .into_iter()
+            .map(|o| {
+                assert_eq!(o.proposer, P0);
+                (o.responder, o.give, o.get)
+            })
+            .collect()
+    };
+    assert_eq!(declined(&game), vec![(P1, t(1), g(1)), (P1, t(2), g(1))]);
+    ok(&mut game, P0, &Action::EndTurn);
+    assert_eq!(declined(&game), vec![]);
+}
+
+#[test]
 fn offers_are_never_listed() {
     let game = traders();
     assert!(

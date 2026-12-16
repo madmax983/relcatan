@@ -15,7 +15,7 @@ use isles::rng::Rng;
 use isles::schema::{heading, names as n, relvar_names};
 use isles::{
     Action, Award, BuildingKind, Bundle, CharterKind, Config, EdgeId, Event, Game, GameError,
-    Phase, PlayerId, Resource, Seat, TileId, VertexId,
+    Knowledge, Phase, PlayerId, Resource, Seat, TileId, VertexId,
 };
 use relvar::{Assignment, Database, DatabaseError, InMemoryEngine, Relation, Tuple};
 
@@ -155,6 +155,24 @@ pub fn assert_conserved(game: &G) {
         total = total.checked_add(&h).unwrap();
     }
     assert_eq!(total, Bundle([19; 5]));
+}
+
+/// Asserts that every hand lies within what the table knows of it, and
+/// that every known interval is ordered.
+pub fn assert_knowledge_sound<E: relvar::StorageEngine>(game: &Game<E>) {
+    let known = game.knowledge().unwrap();
+    let players = game.players().unwrap();
+    assert_eq!(known.len(), players.len(), "an interval per player");
+    for info in players {
+        let k = known[&info.id];
+        let hand = game.hand(info.id).unwrap();
+        assert!(k.high.covers(&k.low), "player {}: {k:?}", info.id);
+        assert!(
+            k.contains(&hand),
+            "player {}: {hand} outside {k:?}",
+            info.id
+        );
+    }
 }
 
 /// A generator state whose next two dice are `d1` and `d2`.
@@ -447,7 +465,9 @@ pub fn breaker(geo: &Geo, path: &[VertexId], room: &Room) -> (usize, VertexId, V
 /// A position written straight into the relvars of a fresh game.
 ///
 /// Defaults: the main phase of turn 5, dice rolled, player 0 to play, the
-/// storm on the dunes, empty hands and board, nobody holding anything.
+/// storm on the dunes, empty hands and board, nobody holding anything. The
+/// table knows only the size of each hand ([`Knowledge::vague`]) unless
+/// [`Scenario::known`] says otherwise.
 #[derive(Debug, Clone)]
 pub struct Scenario {
     pub seed: u64,
@@ -455,6 +475,8 @@ pub struct Scenario {
     pub buildings: Vec<(VertexId, PlayerId, BuildingKind)>,
     pub causeways: Vec<(EdgeId, PlayerId)>,
     pub hands: BTreeMap<PlayerId, Bundle>,
+    /// What the table knows of a hand, where it is not just its size.
+    pub known: BTreeMap<PlayerId, Knowledge>,
     pub phase: Phase,
     pub current: PlayerId,
     pub turn: u32,
@@ -484,6 +506,7 @@ impl Scenario {
             buildings: Vec::new(),
             causeways: Vec::new(),
             hands: BTreeMap::new(),
+            known: BTreeMap::new(),
             phase: Phase::Main,
             current: P0,
             turn: 5,
@@ -528,6 +551,12 @@ impl Scenario {
 
     pub fn hand(mut self, p: PlayerId, b: Bundle) -> Self {
         self.hands.insert(p, b);
+        self
+    }
+
+    /// What the table knows of `p`'s hand (it must contain the hand).
+    pub fn known(mut self, p: PlayerId, k: Knowledge) -> Self {
+        self.known.insert(p, k);
         self
     }
 
@@ -666,6 +695,22 @@ impl Scenario {
             }
         }
         out.push(rel(n::HAND, hand_rows));
+        let known: BTreeMap<PlayerId, Knowledge> = (0..self.players as i64)
+            .map(PlayerId)
+            .map(|p| {
+                let total = self.hands.get(&p).map_or(0, Bundle::total);
+                let k = self
+                    .known
+                    .get(&p)
+                    .copied()
+                    .unwrap_or_else(|| Knowledge::vague(total));
+                (p, k)
+            })
+            .collect();
+        out.push((
+            n::KNOWN,
+            Assignment::Replace(isles::schema::knowledge_relation(&known).unwrap()),
+        ));
         out.push(rel(
             n::BANK,
             Resource::ALL

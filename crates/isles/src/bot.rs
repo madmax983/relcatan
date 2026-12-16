@@ -3,9 +3,10 @@
 //! The bot never invents a move. [`choose`] asks [`Game::legal_actions`] for
 //! the moves open to the seat, reads a snapshot of the board from the
 //! relvars (`TILE`, `TILE_TOKEN`, `TILE_VERTEX`, `EDGE`, the harbors,
-//! `BUILDING`, `CAUSEWAY`, `STORM`, the hands and the scores) and scores the
-//! listed moves. Ties go to the move listed first, and the scores are
-//! integers, so the same state always gives the same move.
+//! `BUILDING`, `CAUSEWAY`, `STORM`, its own hand, what the table knows of
+//! every hand (`KNOWN`) and the scores) and scores the listed moves. Ties
+//! go to the move listed first, and the scores are integers, so the same
+//! state always gives the same move.
 //!
 //! The policy, phase by phase:
 //!
@@ -19,8 +20,9 @@
 //! - **Move storm:** the hex that hurts the points leader most and none of
 //!   its own; raid the leader, else whoever holds most cards.
 //! - **Main:** citadel, outpost, a causeway that takes the Grand Causeway,
-//!   a useful bounty or decree, a bank trade that completes a build this
-//!   turn, a trade offer to another player (see below), with more than 7
+//!   a useful bounty or a decree that surely collects enough (judged by
+//!   what the table knows of the other hands), a bank trade that completes
+//!   a build this turn, a trade offer to another player (see below), with more than 7
 //!   cards a bank trade that brings a goal closer, a causeway towards a free
 //!   corner (capped), a surveyor, a charter, a warden, and finally end the
 //!   turn.
@@ -31,13 +33,22 @@
 //! and holds cards that goal does not need, it offers one of them (or two,
 //! for one card it lacks) to an opponent it has not asked this turn and who
 //! is not close to winning. It only makes offers that bring its own goals
-//! closer. The partner is chosen from public information alone: enough
-//! cards in hand and buildings that yield what it asks for. It never looks
-//! at the partner's hand, because an offer is public and choosing by the
-//! hand would tell the table what that player holds; so some offers are
-//! declined, and the bot makes at most one offer a turn.
+//! closer. The partner is chosen from public information alone: what the
+//! whole table knows of their hand ([`crate::Knowledge`], ADR 0007), what
+//! their buildings yield, and how the bot itself would answer in their
+//! seat holding the cards the table knows they hold. It prefers a partner
+//! who surely holds what it asks for, and never asks one who surely does
+//! not. It never looks at another player's hand (it does not even keep
+//! one), because an offer is public and choosing by the hand would tell
+//! the table what that player holds; so some offers are still declined,
+//! and the bot makes at most one offer a turn.
 //! It never loops: each offer is recorded in `OFFERED` for the rest of the
 //! turn, and the rules allow [`crate::cost::OFFERS_PER_TURN`] offers a turn.
+//!
+//! [`TradeCounsel`] lends the same public-information judgement to an
+//! interface advising a human proposer (the desktop window's trade
+//! assistant): whether a bot partner may welcome an offer, and what each
+//! player's buildings yield.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -50,6 +61,7 @@ use crate::domain::{
 };
 use crate::error::{GameError, Result};
 use crate::game::{Game, TurnState};
+use crate::knowledge::Knowledge;
 use crate::queries::{Offer, Score, longest_trail, resource_named};
 use crate::rel::{get_count, get_int, get_text};
 use crate::schema::names as n;
@@ -130,6 +142,62 @@ pub fn accepts_trade<E: StorageEngine>(
         return Ok(false);
     }
     Ok(View::read(game, responder)?.accepts(proposer, receive, pay))
+}
+
+/// The bot's judgement of trade offers, from public information only, for
+/// an interface advising a human proposer.
+///
+/// It is read from the proposer's seat ([`TradeCounsel::read`]), so the
+/// only hand it holds is the proposer's own; every other hand is judged
+/// by what the whole table knows of it ([`Knowledge`], ADR 0007), as the
+/// bot does when it chooses its own trade partners. Showing its verdicts
+/// to the proposer therefore reveals nothing hidden.
+#[derive(Clone)]
+pub struct TradeCounsel {
+    view: View,
+}
+
+impl TradeCounsel {
+    /// The counsel of `proposer`'s seat now.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub fn read<E: StorageEngine>(game: &Game<E>, proposer: PlayerId) -> Result<Self> {
+        Ok(Self {
+            view: View::read(game, proposer)?,
+        })
+    }
+
+    /// Whether a bot in `partner`'s seat may accept being given `give` for
+    /// `get`, as far as the table can tell: the bot's own answer rule
+    /// ([`accepts_trade`]) applied to the cards the table knows `partner`
+    /// surely holds plus what is asked for. `false` for a player not
+    /// seated, or the proposer themself.
+    #[must_use]
+    pub fn may_welcome(&self, partner: PlayerId, give: &Bundle, get: &Bundle) -> bool {
+        self.view
+            .known
+            .get(&partner)
+            .is_some_and(|known| self.view.may_welcome(partner, known, give, get))
+    }
+
+    /// What `p`'s buildings yield of each resource, in pips per 36 rolls
+    /// (citadels twice; the hex under the storm left out), indexed by
+    /// [`Resource::index`]. The board is public.
+    #[must_use]
+    pub fn yields(&self, p: PlayerId) -> [u32; 5] {
+        self.view.production(p)
+    }
+}
+
+/// What the table knows of whether a partner holds the cards asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Holds {
+    /// The table's lows cover them.
+    Surely,
+    /// The table's highs cover them, the lows do not.
+    Maybe,
 }
 
 /// Public points from which a player is treated as about to win.
@@ -310,8 +378,11 @@ struct View {
     causeways: BTreeMap<EdgeId, PlayerId>,
     /// The storm's hex.
     storm: TileId,
-    /// Every hand.
-    hands: BTreeMap<PlayerId, Bundle>,
+    /// The bot's own hand. Other hands are never kept: the bot judges them
+    /// only by what the whole table knows ([`View::known`]).
+    hand: Bundle,
+    /// What the whole table knows of every hand (public).
+    known: BTreeMap<PlayerId, Knowledge>,
     /// The bank.
     bank: Bundle,
     /// Every score.
@@ -407,7 +478,8 @@ impl View {
             buildings,
             causeways,
             storm: game.storm()?,
-            hands: ledger.hands,
+            hand: ledger.hand(me),
+            known: ledger.known,
             bank: ledger.bank,
             scores: game.scores()?.into_iter().map(|s| (s.player, s)).collect(),
             awards: game.awards()?,
@@ -420,26 +492,40 @@ impl View {
     /// Whether the bot, receiving `receive` from `proposer` and paying
     /// `pay`, accepts (see [`accepts_trade`]).
     fn accepts(&self, proposer: PlayerId, receive: &Bundle, pay: &Bundle) -> bool {
-        if proposer == self.me {
+        self.accepts_as(self.me, &self.hand(), proposer, receive, pay)
+    }
+
+    /// The bot's answer rule for responder `who` holding `hand`: it accepts
+    /// when it can pay, the proposer is not close to winning, and the trade
+    /// brings `who`'s goals closer (or gives more cards without setting
+    /// them back).
+    fn accepts_as(
+        &self,
+        who: PlayerId,
+        hand: &Bundle,
+        proposer: PlayerId,
+        receive: &Bundle,
+        pay: &Bundle,
+    ) -> bool {
+        if proposer == who {
             return false;
         }
-        let hand = self.hand();
         let Some(after) = hand.checked_sub(pay).and_then(|h| h.checked_add(receive)) else {
             return false;
         };
         if self.score(proposer).map_or(0, Score::public_points) >= NEAR_WIN {
             return false;
         }
-        let goals = self.goals();
-        let before = goal_progress(&hand, &goals);
+        let goals = self.goals_of(who);
+        let before = goal_progress(hand, &goals);
         let gained = goal_progress(&after, &goals);
         gained > before || (receive.total() > pay.total() && gained >= before)
     }
 
     // ---- reading the board ------------------------------------------------
 
-    fn hand(&self) -> Bundle {
-        self.hands.get(&self.me).copied().unwrap_or_default()
+    const fn hand(&self) -> Bundle {
+        self.hand
     }
 
     fn score(&self, p: PlayerId) -> Option<&Score> {
@@ -549,7 +635,13 @@ impl View {
     /// How much an outpost on `v` is worth to the bot: pips weighted by
     /// scarcity, more for resources it does not produce yet, plus harbors.
     fn corner_value(&self, v: VertexId) -> i64 {
-        let produced = self.production(self.me);
+        self.corner_value_for(self.me, v)
+    }
+
+    /// How much an outpost on `v` is worth to player `p` (see
+    /// [`View::corner_value`]).
+    fn corner_value_for(&self, p: PlayerId, v: VertexId) -> i64 {
+        let produced = self.production(p);
         let mut value = 0;
         let mut new_kinds = BTreeSet::new();
         let mut here = [0u32; 5];
@@ -586,7 +678,11 @@ impl View {
     /// The best value of a free corner reachable from `start` through at
     /// most `depth` further causeways, discounted by distance.
     fn reach_value(&self, start: VertexId, depth: usize) -> i64 {
-        let me = self.me;
+        self.reach_value_for(self.me, start, depth)
+    }
+
+    /// [`View::reach_value`] for player `me`'s network.
+    fn reach_value_for(&self, me: PlayerId, start: VertexId, depth: usize) -> i64 {
         if self.blocked_for(me, start) {
             return 0;
         }
@@ -595,7 +691,7 @@ impl View {
         let mut queue = VecDeque::from([(start, 0usize)]);
         while let Some((v, d)) = queue.pop_front() {
             if self.is_free(v) {
-                best = best.max(self.corner_value(v) * REACH_DISCOUNT[d] / 100);
+                best = best.max(self.corner_value_for(me, v) * REACH_DISCOUNT[d] / 100);
             }
             if d >= depth || self.blocked_for(me, v) {
                 continue;
@@ -668,18 +764,24 @@ impl View {
             && self.outpost_spots(self.me).is_empty()
     }
 
-    /// Whether some free corner is within two causeways of the bot's network.
-    fn corner_in_reach(&self) -> bool {
-        self.network(self.me)
+    /// Whether some free corner is within two causeways of `p`'s network.
+    fn corner_in_reach(&self, p: PlayerId) -> bool {
+        self.network(p)
             .into_iter()
-            .any(|v| !self.blocked_for(self.me, v) && self.reach_value(v, 2) > 0)
+            .any(|v| !self.blocked_for(p, v) && self.reach_value_for(p, v, 2) > 0)
     }
 
     /// The goals the bot pursues now, most important first.
     fn goals(&self) -> Vec<Goal> {
-        let (outposts, citadels, causeways) = self.pieces(self.me);
-        let spots = !self.outpost_spots(self.me).is_empty();
-        let reachable = spots || self.corner_in_reach();
+        self.goals_of(self.me)
+    }
+
+    /// The goals the bot would pursue in `p`'s seat: everything they depend
+    /// on (pieces, free corners, the deck) is on the table.
+    fn goals_of(&self, p: PlayerId) -> Vec<Goal> {
+        let (outposts, citadels, causeways) = self.pieces(p);
+        let spots = !self.outpost_spots(p).is_empty();
+        let reachable = spots || self.corner_in_reach(p);
         Goal::ALL
             .into_iter()
             .filter(|g| match g {
@@ -885,12 +987,14 @@ impl View {
         if bounty.is_some() {
             return bounty;
         }
+        // What a decree surely collects, by what the table knows of the
+        // other hands (never the hands themselves).
         let decree = |r: Resource| -> Bundle {
             let taken = self
-                .hands
+                .known
                 .iter()
                 .filter(|&(&q, _)| q != self.me)
-                .map(|(_, h)| h[r])
+                .map(|(_, k)| k.low[r])
                 .sum();
             Bundle::of(r, taken)
         };
@@ -938,21 +1042,22 @@ impl View {
     }
 
     /// A trade offer to another player for a card a goal lacks, when the
-    /// bot is at most two cards short of it: the first candidate (goals in
-    /// [`View::trade_targets`] order, then [`offer_candidates`] order, then
-    /// seat order) that brings the bot's goals closer and that the partner
-    /// would accept. Partners are opponents not asked this turn and not
-    /// close to winning.
+    /// bot is at most two cards short of it. Candidates come in
+    /// [`View::trade_targets`] order, then [`offer_candidates`] order; each
+    /// must bring the bot's goals closer. The first candidate that a
+    /// partner surely can pay (and would welcome) is offered; failing that,
+    /// the first one a partner may pay (see [`View::likely_partner`]).
+    /// Partners are opponents not asked this turn and not close to winning.
     fn main_propose(&self, legal: &[Action]) -> Option<Action> {
-        // One offer a turn: the bot cannot see whether a partner can pay,
-        // so it does not pester the table with guesses.
+        // One offer a turn: even the table's knowledge cannot always tell
+        // whether a partner can pay, so the bot does not pester the table.
         if self.state.phase != Phase::Main || !self.offered.is_empty() {
             return None;
         }
         // Partners are judged from what the table can see: their points,
-        // their card count and what their buildings yield. Never their
-        // hand: an offer is public, so choosing by the hand would tell
-        // everyone what the partner holds.
+        // what it knows of their hands and what their buildings yield.
+        // Never their hand: an offer is public, so choosing by the hand
+        // would tell everyone what the partner holds.
         let partners: Vec<PlayerId> = self
             .scores
             .values()
@@ -969,6 +1074,7 @@ impl View {
         let hand = self.hand();
         let goals = self.goals();
         let now = goal_progress(&hand, &goals);
+        let mut fallback = None;
         for target in self.trade_targets(legal) {
             if !(1..=2).contains(&deficit(&hand, &target)) {
                 continue;
@@ -981,50 +1087,77 @@ impl View {
                 if !better {
                     continue;
                 }
-                if let Some(with) = self.likely_partner(&partners, &give, &get) {
-                    return Some(Action::OfferTrade { with, give, get });
+                match self.likely_partner(&partners, &give, &get) {
+                    Some((with, Holds::Surely)) => {
+                        return Some(Action::OfferTrade { with, give, get });
+                    }
+                    Some((with, Holds::Maybe)) if fallback.is_none() => {
+                        fallback = Some(Action::OfferTrade { with, give, get });
+                    }
+                    _ => {}
                 }
             }
         }
-        None
+        fallback
     }
 
-    /// The partner most likely to hold `get` and want `give`, judged only
-    /// from public information: they must hold at least as many cards as
-    /// asked for, their buildings must yield every resource asked for and
-    /// none of those offered. The one whose buildings yield most of what is
-    /// asked wins; ties go to the lower seat.
+    /// The partner most likely to accept giving `get` for `give`, judged
+    /// only from public information: what the whole table knows of their
+    /// hand ([`Knowledge`], built from public moves) and what their
+    /// buildings yield. Never their hand itself.
+    ///
+    /// - Nobody whose hand surely cannot pay `get` (the table's highs do not
+    ///   cover it) is asked, nor anyone who, as far as the table can tell,
+    ///   would not welcome the trade ([`View::may_welcome`]).
+    /// - Partners who surely hold `get` (the lows cover it) come first.
+    ///   Partners who only may hold it must produce every resource asked
+    ///   for.
+    /// - Then partners whose buildings yield none of what is offered, then
+    ///   those whose buildings yield most of what is asked; ties go to the
+    ///   lower seat.
     fn likely_partner(
         &self,
         partners: &[PlayerId],
         give: &Bundle,
         get: &Bundle,
-    ) -> Option<PlayerId> {
+    ) -> Option<(PlayerId, Holds)> {
         partners
             .iter()
             .filter_map(|&p| {
-                let cards = self.hands.get(&p).map_or(0, Bundle::total);
-                if cards < get.total() {
+                let known = self.known.get(&p)?;
+                if !known.may_cover(get) || !self.may_welcome(p, known, give, get) {
                     return None;
                 }
+                let holds = if known.surely_covers(get) {
+                    Holds::Surely
+                } else {
+                    Holds::Maybe
+                };
                 let yields = self.production(p);
-                if Resource::ALL
-                    .into_iter()
-                    .any(|r| give[r] > 0 && yields[r.index()] > 0)
-                {
+                let asked = Resource::ALL.into_iter().filter(|&r| get[r] > 0);
+                if holds == Holds::Maybe && asked.clone().any(|r| yields[r.index()] == 0) {
                     return None;
                 }
-                let mut score = 0;
-                for r in Resource::ALL.into_iter().filter(|&r| get[r] > 0) {
-                    if yields[r.index()] == 0 {
-                        return None;
-                    }
-                    score += yields[r.index()];
-                }
-                Some((std::cmp::Reverse(score), p))
+                let score: u32 = asked.map(|r| yields[r.index()]).sum();
+                let makes_what_is_offered = Resource::ALL
+                    .into_iter()
+                    .any(|r| give[r] > 0 && yields[r.index()] > 0);
+                Some((holds, makes_what_is_offered, std::cmp::Reverse(score), p))
             })
             .min()
-            .map(|(_, p)| p)
+            .map(|(holds, .., p)| (p, holds))
+    }
+
+    /// Whether `p` would welcome being given `give` for `get`, as far as the
+    /// table can tell: the bot answers in `p`'s place (with its own answer
+    /// rule) holding what the table knows `p` surely holds, plus what is
+    /// asked for (which `p` may hold).
+    fn may_welcome(&self, p: PlayerId, known: &Knowledge, give: &Bundle, get: &Bundle) -> bool {
+        let mut hand = known.low;
+        for (r, k) in get.iter() {
+            hand[r] = hand[r].max(k);
+        }
+        self.accepts_as(p, &hand, self.me, give, get)
     }
 
     /// With more than 7 cards (a 7 would cost half of them), one bank trade

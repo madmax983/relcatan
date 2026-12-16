@@ -9,8 +9,8 @@
 //! - **database assertions** (TTM RM Prescription 23, the Golden Rule),
 //!   checked after every statement: the distance rule between outposts,
 //!   piece limits, exactly one storm, the charter deck partition, the shape
-//!   of a pending trade offer, resource conservation and causeway
-//!   connectivity.
+//!   of a pending trade offer, public card knowledge that never contradicts
+//!   a hand, resource conservation and causeway connectivity.
 //!
 //! The engine checks every rule itself first, to report a helpful error;
 //! the database is the backstop that makes a bug in the engine fail loudly
@@ -27,9 +27,10 @@ use relvar::constraints::{
 use relvar::{Database, Query, RelationType, ScalarType, ScalarValue, StorageEngine};
 
 use crate::action::Phase;
-use crate::domain::{Award, BuildingKind, CharterKind, Resource, Terrain, cost};
+use crate::domain::{Award, BuildingKind, CharterKind, PlayerId, Resource, Terrain, cost};
 use crate::error::{AlgebraExt, Result};
-use crate::rel::{get_count, get_int, get_text, relation_type};
+use crate::knowledge::Knowledge;
+use crate::rel::{get_count, get_int, get_text, int, relation, relation_type, row, text};
 
 /// Attribute type shorthand for the schema table.
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +96,9 @@ pub mod names {
     pub const PLAYER: &str = "PLAYER";
     /// Cards in each player's hand, per resource.
     pub const HAND: &str = "HAND";
+    /// What the whole table knows about each hand: per player and
+    /// resource, the hand holds between `low` and `high` cards of it.
+    pub const KNOWN: &str = "KNOWN";
     /// Cards in the bank, per resource.
     pub const BANK: &str = "BANK";
     /// Outposts and citadels.
@@ -130,6 +134,9 @@ pub mod names {
     pub const OFFER_LINE: &str = "OFFER_LINE";
     /// The offers the current player has made this turn, numbered.
     pub const OFFERED: &str = "OFFERED";
+    /// The cards of the offers declined this turn, by offer number. Kept
+    /// so that a resumed game still knows what was refused.
+    pub const DECLINED: &str = "DECLINED";
 }
 
 use names as n;
@@ -237,6 +244,21 @@ const DEFS: &[Def] = &[
     Def {
         name: n::HAND,
         attrs: &[("player_id", Int), ("resource", Text), ("amount", Int)],
+        key: &["player_id", "resource"],
+        alternate_keys: &[],
+        foreign_keys: &[
+            (&["player_id"], n::PLAYER, &["player_id"]),
+            (&["resource"], n::RESOURCE, &["resource"]),
+        ],
+    },
+    Def {
+        name: n::KNOWN,
+        attrs: &[
+            ("player_id", Int),
+            ("resource", Text),
+            ("low", Int),
+            ("high", Int),
+        ],
         key: &["player_id", "resource"],
         alternate_keys: &[],
         foreign_keys: &[
@@ -399,11 +421,49 @@ const DEFS: &[Def] = &[
         alternate_keys: &[],
         foreign_keys: &[(&["responder"], n::PLAYER, &["player_id"])],
     },
+    Def {
+        name: n::DECLINED,
+        attrs: &[
+            ("offer_no", Int),
+            ("side", Text),
+            ("resource", Text),
+            ("amount", Int),
+        ],
+        key: &["offer_no", "side", "resource"],
+        alternate_keys: &[],
+        // Only an offer made this turn can have been declined.
+        foreign_keys: &[
+            (&["offer_no"], n::OFFERED, &["offer_no"]),
+            (&["resource"], n::RESOURCE, &["resource"]),
+        ],
+    },
 ];
 
 /// The relvars added with trade offers. A save written before them lacks
 /// them; [`reconcile`] creates them, empty, when it is resumed.
 const ADDED_WITH_TRADE_OFFERS: &[&str] = &[n::OFFER, n::OFFER_LINE, n::OFFERED];
+
+/// The relvar added with public card knowledge (ADR 0007). A save written
+/// before it lacks it; [`reconcile`] creates it and fills it from public
+/// information only.
+const ADDED_WITH_PUBLIC_KNOWLEDGE: &[&str] = &[n::KNOWN];
+
+/// The relvar that records declined offers. A save written before it
+/// lacks it; [`reconcile`] creates it empty, so a game resumed mid-turn
+/// from such a save forgets the declines made before it was saved.
+const ADDED_WITH_DECLINES: &[&str] = &[n::DECLINED];
+
+/// Whether relvar `name` was added after the first version, so that an
+/// older save may lack it.
+fn added_later(name: &str) -> bool {
+    [
+        ADDED_WITH_TRADE_OFFERS,
+        ADDED_WITH_PUBLIC_KNOWLEDGE,
+        ADDED_WITH_DECLINES,
+    ]
+    .iter()
+    .any(|names| names.contains(&name))
+}
 
 /// The two sides of an `OFFER_LINE`: what the proposer gives, and what the
 /// proposer gets.
@@ -441,7 +501,7 @@ pub fn relvar_names() -> Vec<&'static str> {
 pub fn required_relvar_names() -> Vec<&'static str> {
     DEFS.iter()
         .map(|d| d.name)
-        .filter(|name| !ADDED_WITH_TRADE_OFFERS.contains(name))
+        .filter(|name| !added_later(name))
         .collect()
 }
 
@@ -498,13 +558,29 @@ fn between(name: &str, attr: &str, lo: i64, hi: i64) -> CheckConstraint {
     )
 }
 
+/// `KNOWN`'s CHECKs: an interval never starts below zero or ends before
+/// it starts.
+fn knowledge_checks() -> CheckConstraints {
+    CheckConstraints::new()
+        .with_constraint(ge_zero("known_low_non_negative", "low"))
+        .with_constraint(CheckConstraint::new(
+            "known_low_within_high",
+            "low is at most high",
+            ConstraintExpression::Cmp {
+                left: "low".to_string(),
+                op: CmpOp::Le,
+                right: ValueOrRef::Attribute("high".to_string()),
+            },
+        ))
+}
+
 fn checks() -> Vec<(&'static str, CheckConstraints)> {
     let resources: Vec<&str> = Resource::ALL.iter().map(|r| r.name()).collect();
     let charters: Vec<&str> = CharterKind::ALL.iter().map(|k| k.name()).collect();
     let terrains: Vec<&str> = Terrain::ALL.iter().map(|t| t.name()).collect();
     let awards: Vec<&str> = Award::ALL.iter().map(|a| a.name()).collect();
     let phases: Vec<&str> = Phase::ALL.iter().map(|p| p.name()).collect();
-    vec![
+    [
         (
             n::RESOURCE,
             CheckConstraints::new().with_constraint(one_of(
@@ -517,6 +593,7 @@ fn checks() -> Vec<(&'static str, CheckConstraints)> {
             n::HAND,
             CheckConstraints::new().with_constraint(ge_zero("hand_non_negative", "amount")),
         ),
+        (n::KNOWN, knowledge_checks()),
         (
             n::BANK,
             CheckConstraints::new().with_constraint(ge_zero("bank_non_negative", "amount")),
@@ -581,11 +658,30 @@ fn checks() -> Vec<(&'static str, CheckConstraints)> {
                 .with_constraint(ge_zero("setup_step_non_negative", "setup_step"))
                 .with_constraint(ge_zero("free_causeways_non_negative", "free_causeways")),
         ),
+    ]
+    .into_iter()
+    .chain(offer_checks())
+    .collect()
+}
+
+/// The CHECK constraints of the offer relvars.
+fn offer_checks() -> [(&'static str, CheckConstraints); 3] {
+    [
         (
             n::OFFER_LINE,
             CheckConstraints::new()
                 .with_constraint(one_of("known_offer_side", "side", &[side::GIVE, side::GET]))
                 .with_constraint(gt_zero("offer_amount_positive", "amount")),
+        ),
+        (
+            n::DECLINED,
+            CheckConstraints::new()
+                .with_constraint(one_of(
+                    "known_declined_side",
+                    "side",
+                    &[side::GIVE, side::GET],
+                ))
+                .with_constraint(gt_zero("declined_amount_positive", "amount")),
         ),
         (
             n::OFFERED,
@@ -869,6 +965,45 @@ fn offer_assertions() -> Vec<DeclarativeAssertion> {
     ]
 }
 
+/// The assertions on public card knowledge: one interval per player and
+/// resource, and every hand within its intervals.
+fn knowledge_assertions() -> Vec<DeclarativeAssertion> {
+    let attr_cmp = |left: &str, op, right: &str| ConstraintExpression::Cmp {
+        left: left.to_string(),
+        op,
+        right: ValueOrRef::Attribute(right.to_string()),
+    };
+    vec![
+        DeclarativeAssertion::new(
+            KNOWLEDGE_COVERS_EVERY_HAND,
+            "The table's knowledge has an interval for every player and resource",
+            AssertionCondition::Equal(
+                Query::scan(n::KNOWN).project(vec!["player_id", "resource"]),
+                Query::scan(n::PLAYER)
+                    .project(vec!["player_id"])
+                    .join(Query::scan(n::RESOURCE)),
+            ),
+        ),
+        DeclarativeAssertion::new(
+            KNOWLEDGE_IS_SOUND,
+            "Every hand lies within what the table knows about it",
+            AssertionCondition::IsEmpty(Query::scan(n::HAND).join(Query::scan(n::KNOWN)).restrict(
+                ConstraintExpression::Or(
+                    Box::new(attr_cmp("amount", CmpOp::Lt, "low")),
+                    Box::new(attr_cmp("amount", CmpOp::Gt, "high")),
+                ),
+            )),
+        ),
+    ]
+}
+
+/// Name of the assertion that the table's knowledge never contradicts a
+/// hand: `IS_EMPTY((HAND JOIN KNOWN) WHERE amount < low OR amount > high)`.
+pub const KNOWLEDGE_IS_SOUND: &str = "knowledge_is_sound";
+/// Name of the assertion that `KNOWN` has one tuple per player and
+/// resource: `KNOWN{player_id, resource} = PLAYER{player_id} JOIN RESOURCE`.
+pub const KNOWLEDGE_COVERS_EVERY_HAND: &str = "knowledge_covers_every_hand";
+
 fn card_ids(relvar: &str) -> Query {
     Query::scan(relvar).project(vec!["card_id"])
 }
@@ -982,6 +1117,7 @@ pub fn declarative_assertions() -> Vec<DeclarativeAssertion> {
     .into_iter()
     .chain(turn_state_assertions())
     .chain(offer_assertions())
+    .chain(knowledge_assertions())
     .collect()
 }
 
@@ -1104,10 +1240,11 @@ pub fn install_assertions<E: StorageEngine>(db: &mut Database<E>) -> Result<()> 
 ///
 /// Registers the closure assertions the save names (Relvar stores only
 /// their names), creates the relvars added since the save was written
-/// (empty: a save from before trade offers has no offer pending and has
-/// made none this turn), adds every assertion the save's catalog lacks (a
-/// save written by an older version, or one interrupted while it was
-/// created), and re-applies the CHECK constraints.
+/// (the offer relvars empty: a save from before trade offers has no offer
+/// pending and has made none this turn; `KNOWN` filled from public
+/// information only, see [`initial_knowledge`]), adds every assertion the
+/// save's catalog lacks (a save written by an older version, or one
+/// interrupted while it was created), and re-applies the CHECK constraints.
 ///
 /// Every relvar of [`required_relvar_names`] must exist already.
 ///
@@ -1125,9 +1262,18 @@ pub fn reconcile<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
     }
     let missing: Vec<&Def> = DEFS
         .iter()
-        .filter(|d| ADDED_WITH_TRADE_OFFERS.contains(&d.name) && !db.relvar_exists(d.name))
+        .filter(|d| added_later(d.name) && !db.relvar_exists(d.name))
         .collect();
     create_relvars(db, &missing)?;
+    // Every game has players, so an empty KNOWN was created (by this call,
+    // or by one interrupted before it filled the relvar) and never filled.
+    // An empty KNOWN never passes `knowledge_covers_every_hand`, so this
+    // cannot overwrite real knowledge.
+    if db.query(n::KNOWN)?.cardinality() == 0 {
+        let hands = db.query(n::HAND)?;
+        let known = initial_knowledge(&hands)?;
+        db.multiple_assign([(n::KNOWN, relvar::Assignment::Replace(known))])?;
+    }
     for (relvar, constraints) in checks() {
         db.set_check_constraints(relvar, constraints)?;
     }
@@ -1152,6 +1298,47 @@ pub fn reconcile<E: StorageEngine>(db: &mut Database<E>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What the table knows of every hand when it has seen none of the cards.
+///
+/// For each player in `hands` (a `HAND`-shaped relation): between none and
+/// all of the hand's public card count of each resource, tightened by that
+/// count ([`Knowledge::vague`]). Sound for any hands.
+///
+/// # Errors
+///
+/// [`crate::GameError::Corrupt`] if a tuple is malformed.
+pub fn initial_knowledge(hands: &relvar::Relation) -> Result<relvar::Relation> {
+    let mut totals: BTreeMap<i64, u32> = BTreeMap::new();
+    for t in hands.tuples() {
+        *totals.entry(get_int(t, "player_id")?).or_default() += get_count(t, "amount")?;
+    }
+    let known: BTreeMap<PlayerId, Knowledge> = totals
+        .into_iter()
+        .map(|(p, total)| (PlayerId(p), Knowledge::vague(total).tightened(total)))
+        .collect();
+    knowledge_relation(&known)
+}
+
+/// The `KNOWN` relation holding `known`.
+///
+/// # Errors
+///
+/// [`crate::GameError::Algebra`] if a tuple cannot be built.
+pub fn knowledge_relation(known: &BTreeMap<PlayerId, Knowledge>) -> Result<relvar::Relation> {
+    let mut tuples = Vec::new();
+    for (p, k) in known {
+        for r in Resource::ALL {
+            tuples.push(row(&[
+                int("player_id", p.0),
+                text("resource", r.name()),
+                int("low", i64::from(k.low[r])),
+                int("high", i64::from(k.high[r])),
+            ])?);
+        }
+    }
+    relation(heading(n::KNOWN), tuples)
 }
 
 /// Reads one count per resource from a `{resource, amount}`-shaped relation.
@@ -1193,8 +1380,18 @@ mod tests {
     #[test]
     fn relvars_added_later_are_the_only_optional_ones() {
         let required = required_relvar_names();
-        assert_eq!(required.len() + ADDED_WITH_TRADE_OFFERS.len(), DEFS.len());
-        for name in ADDED_WITH_TRADE_OFFERS {
+        assert_eq!(
+            required.len()
+                + ADDED_WITH_TRADE_OFFERS.len()
+                + ADDED_WITH_PUBLIC_KNOWLEDGE.len()
+                + ADDED_WITH_DECLINES.len(),
+            DEFS.len()
+        );
+        for name in ADDED_WITH_TRADE_OFFERS
+            .iter()
+            .chain(ADDED_WITH_PUBLIC_KNOWLEDGE)
+            .chain(ADDED_WITH_DECLINES)
+        {
             assert!(!required.contains(name), "{name}");
             assert!(def(name).is_some(), "{name}");
         }

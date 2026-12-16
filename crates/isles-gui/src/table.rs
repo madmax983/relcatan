@@ -6,23 +6,25 @@
 //! state of its own: every answer is read from the relvars, and every move
 //! goes through [`Game::apply`]. It holds only what belongs to the
 //! interface: the log as it was told (with private notes for the players
-//! allowed to read them), the latest trade news, the half-made choices in
-//! the panel (a discard being picked, a bounty's resources, a trade offer
-//! being built) and who is at the keyboard.
+//! allowed to read them), the latest trade news, the half-made choices in the
+//! panel (a discard being picked, a bounty's resources, a trade offer being
+//! built) and who is at the keyboard.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use isles::bot::TradeCounsel;
 use isles::{
-    Action, Award, Bundle, CharterKind, Event, Game, Offer, Phase, PlayerId, Resource, SeatKind,
-    TileId, TurnState, bot, cost,
+    Action, Award, Bundle, CharterKind, Event, Game, Knowledge, Offer, Phase, PlayerId, Resource,
+    Score, SeatKind, TileId, TurnState, bot, cost,
 };
 use isles_cli::render::{BoardView, Cast, Style};
 use isles_cli::session::BOT_ACTIONS_PER_TURN;
 use relvar::StorageEngine;
 
+use crate::assist::{self, Goal, Note, Partner};
 use crate::geometry::{Clickable, Geometry, Spot};
 use crate::moves::{BuildMode, Choice, Moves};
 use crate::text;
@@ -193,6 +195,9 @@ pub enum Command {
     OfferMore(Side, Resource),
     /// Take one of a resource off a side of the offer being built.
     OfferLess(Side, Resource),
+    /// Fill the offer being built (opening the picker) with the trade
+    /// assistant's idea of this index.
+    OfferIdea(usize),
     /// Send the offer being built.
     OfferSend,
     /// Put away every half-made choice.
@@ -283,8 +288,11 @@ pub struct Snapshot {
     /// The trade offer waiting for an answer (its terms are public).
     pub offer: Option<Offer>,
     /// What the player at the keyboard may offer, when they may make
-    /// offers (their own main phase).
+    /// offers (their own main phase), with the trade assistant's ideas.
     pub trading: Option<Trading>,
+    /// What the offer being built would do, and whether its partner can
+    /// pay, as far as the table knows (empty with no offer being built).
+    pub offer_preview: Vec<Note>,
     /// The latest trade news this turn.
     pub toast: Option<Toast>,
     /// The seed, shown once nobody can gain from it.
@@ -321,6 +329,9 @@ impl Snapshot {
 /// screen. While a discard is owed, `a` picks one and `enter`
 /// makes it; while the storm waits for a victim, `1` to `4` pick one;
 /// `t` opens the picker for offering a trade and `enter` sends the offer;
+/// while the picker is open, `1` to the number of ideas shown (at most
+/// [`assist::IDEAS_SHOWN`]) fill it with that trade idea and
+/// `tab` with the next one (instead of choosing what to build);
 /// `y` and `n` accept or decline a trade offered to the player.
 /// Keys whose move is not legal now do nothing.
 #[must_use]
@@ -347,6 +358,18 @@ pub fn shortcut(key: &str, s: &Snapshot) -> Option<Command> {
             "escape" => Some(Command::Cancel),
             _ => None,
         };
+    }
+    if let (Some(draft), Some(t)) = (&s.picks.offer, &s.trading) {
+        if key == "tab" {
+            let next = t.idea_of(draft).map_or(0, |i| i + 1);
+            return (!t.ideas.is_empty()).then(|| Command::OfferIdea(next % t.ideas.len()));
+        }
+        if let Ok(n) = key.parse::<usize>() {
+            return n
+                .checked_sub(1)
+                .filter(|i| *i < t.ideas.len())
+                .map(Command::OfferIdea);
+        }
     }
     let build = |mode: BuildMode| m.can_build(mode).then_some(Command::Build(mode));
     match key {
@@ -717,39 +740,111 @@ impl<E: StorageEngine> Table<E> {
             | Command::OfferTo(_)
             | Command::OfferMore(..)
             | Command::OfferLess(..)
+            | Command::OfferIdea(_)
             | Command::OfferSend => self.offer_command(actor, &command)?,
             Command::TakeKeyboard => {}
         }
         Ok(())
     }
 
-    /// What `actor` may offer now: only the current player, in the main
-    /// phase.
-    fn trading(&self, actor: PlayerId) -> Result<Option<Trading>> {
+    /// What `actor` may offer now (only the current player, in the main
+    /// phase), with the trade assistant's ideas, and the bot's counsel from
+    /// their seat (it judges other hands by public knowledge alone).
+    fn trading(&self, actor: PlayerId) -> Result<Option<(Trading, TradeCounsel)>> {
         let state = self.game.turn_state()?;
         if state.phase != Phase::Main || state.current != actor {
             return Ok(None);
         }
-        let mut partners: Vec<(PlayerId, u32)> = self
-            .game
-            .scores()?
-            .into_iter()
+        let counsel = TradeCounsel::read(&self.game, actor)?;
+        let scores = self.game.scores()?;
+        let known = self.game.knowledge()?;
+        let offered = self.game.offers_made()?;
+        // Read from the game, not remembered here: a resumed game keeps them.
+        let declined = self.game.offers_declined()?;
+        let mut partners: Vec<Partner> = scores
+            .iter()
             .filter(|s| s.player != actor)
-            .map(|s| (s.player, s.cards))
+            .map(|s| Partner {
+                player: s.player,
+                name: self.cast.name(s.player),
+                bot: self.is_bot(s.player),
+                cards: s.cards,
+                known: known
+                    .get(&s.player)
+                    .copied()
+                    .unwrap_or_else(|| Knowledge::vague(s.cards)),
+                yields: counsel.yields(s.player),
+                asked: u32::try_from(offered.iter().filter(|q| **q == s.player).count())
+                    .unwrap_or(u32::MAX),
+                declined: declined
+                    .iter()
+                    .filter(|o| o.responder == s.player)
+                    .map(|o| (o.give, o.get))
+                    .collect(),
+            })
             .collect();
-        partners.sort_unstable();
-        Ok(Some(Trading {
+        partners.sort_unstable_by_key(|p| p.player);
+        let hand = self.game.hand(actor)?;
+        let goals = match scores.iter().find(|s| s.player == actor) {
+            Some(score) => self.goals(actor, score)?,
+            None => Vec::new(),
+        };
+        let welcome = |p: &Partner, give: &Bundle, get: &Bundle| {
+            !p.bot || counsel.may_welcome(p.player, give, get)
+        };
+        let ideas = assist::ideas(&hand, &goals, &partners, &welcome);
+        let trading = Trading {
             player: actor,
-            hand: self.game.hand(actor)?,
+            hand,
             partners,
-            made: u32::try_from(self.game.offers_made()?.len()).unwrap_or(u32::MAX),
-        }))
+            made: u32::try_from(offered.len()).unwrap_or(u32::MAX),
+            goals,
+            ideas,
+        };
+        Ok(Some((trading, counsel)))
+    }
+
+    /// What `p` can save cards for now, most valuable first: a citadel
+    /// (with an outpost to upgrade), an outpost (with a free corner on their
+    /// causeways), a charter (while the deck lasts) and a causeway (with a
+    /// side to build on), each while pieces are left.
+    fn goals(&self, p: PlayerId, score: &Score) -> Result<Vec<Goal>> {
+        let mut goals = Vec::new();
+        for goal in Goal::ALL {
+            let open = match goal {
+                Goal::Citadel => score.outposts > 0 && score.citadels < cost::CITADELS_PER_PLAYER,
+                Goal::Outpost => {
+                    score.outposts < cost::OUTPOSTS_PER_PLAYER
+                        && !self.game.outpost_spots(p)?.is_empty()
+                }
+                Goal::Charter => self.game.deck_size()? > 0,
+                Goal::Causeway => {
+                    score.causeways < cost::CAUSEWAYS_PER_PLAYER
+                        && !self.game.causeway_spots(p)?.is_empty()
+                }
+            };
+            if open {
+                goals.push(goal);
+            }
+        }
+        Ok(goals)
     }
 
     /// Builds, or sends, the trade offer in the picker. An offer that
     /// cannot be sent is explained in the status line, and the draft kept.
     fn offer_command(&mut self, actor: PlayerId, command: &Command) -> Result<()> {
-        let trading = self.trading(actor)?;
+        let trading = self.trading(actor)?.map(|(t, _)| t);
+        if let Command::OfferIdea(i) = *command {
+            if let Some(d) = trading
+                .as_ref()
+                .filter(|t| t.blocked().is_none())
+                .and_then(|t| t.idea_draft(i))
+            {
+                self.picks.offer = Some(d);
+                self.status = None;
+            }
+            return Ok(());
+        }
         if *command == Command::ToggleOffer {
             self.picks.offer = match (&self.picks.offer, &trading) {
                 (None, Some(t)) => t.draft(),
@@ -895,7 +990,8 @@ impl<E: StorageEngine> Table<E> {
                 } else {
                     TradeNews::Declined
                 };
-                let text = self.terms.take().map_or_else(
+                let terms = self.terms.take();
+                let text = terms.map_or_else(
                     || raw.to_string(),
                     |(give, get)| format!("{raw} of {give} for {get}"),
                 );
@@ -1014,25 +1110,7 @@ impl<E: StorageEngine> Table<E> {
         } else {
             None
         };
-        let seats = scores
-            .iter()
-            .map(|s| SeatRow {
-                player: s.player,
-                name: self.cast.name(s.player),
-                kind: self
-                    .cast
-                    .players()
-                    .find(|i| i.id == s.player)
-                    .map_or(SeatKind::Bot, |i| i.kind),
-                points: text::points(s, reveal || viewer == Some(s.player)),
-                cards: s.cards,
-                charters: s.charters,
-                wardens: s.wardens,
-                longest: s.longest_causeway,
-                buildings: (s.outposts, s.citadels),
-                current: s.player == state.current && state.phase != Phase::Over,
-            })
-            .collect();
+        let seats = self.seats(&scores, &state, viewer, reveal);
         let holders = self.game.awards()?;
         let awards = Award::ALL
             .iter()
@@ -1056,7 +1134,11 @@ impl<E: StorageEngine> Table<E> {
             .iter()
             .map(|l| (l.shown_to(viewer, reveal), l.player, l.kind))
             .collect();
-        let trading = actor.map(|p| self.trading(p)).transpose()?.flatten();
+        let traded = actor.map(|p| self.trading(p)).transpose()?.flatten();
+        let offer_preview = traded
+            .as_ref()
+            .map_or_else(Vec::new, |(t, counsel)| self.offer_preview(t, counsel));
+        let trading = traded.map(|(t, _)| t);
         Ok(Snapshot {
             screen,
             board,
@@ -1078,6 +1160,7 @@ impl<E: StorageEngine> Table<E> {
             log,
             offer,
             trading,
+            offer_preview,
             toast: self.toast.clone(),
             seed: (reveal || self.humans().is_empty()).then_some(state.seed),
             banner,
@@ -1090,6 +1173,48 @@ impl<E: StorageEngine> Table<E> {
                 .collect(),
             saved_in: self.opts.saved_in.as_ref().map(|d| d.display().to_string()),
         })
+    }
+
+    /// The scores table, with points as `viewer` may see them.
+    fn seats(
+        &self,
+        scores: &[Score],
+        state: &TurnState,
+        viewer: Option<PlayerId>,
+        reveal: bool,
+    ) -> Vec<SeatRow> {
+        scores
+            .iter()
+            .map(|s| SeatRow {
+                player: s.player,
+                name: self.cast.name(s.player),
+                kind: self
+                    .cast
+                    .players()
+                    .find(|i| i.id == s.player)
+                    .map_or(SeatKind::Bot, |i| i.kind),
+                points: text::points(s, reveal || viewer == Some(s.player)),
+                cards: s.cards,
+                charters: s.charters,
+                wardens: s.wardens,
+                longest: s.longest_causeway,
+                buildings: (s.outposts, s.citadels),
+                current: s.player == state.current && state.phase != Phase::Over,
+            })
+            .collect()
+    }
+
+    /// What the offer being built would do for its proposer, and whether
+    /// its partner can (and, a bot, would) pay, as far as the table knows.
+    fn offer_preview(&self, t: &Trading, counsel: &TradeCounsel) -> Vec<Note> {
+        let Some(d) = &self.picks.offer else {
+            return Vec::new();
+        };
+        let partner = t.partner(d.with);
+        let welcome = partner
+            .filter(|p| p.bot && !d.give.is_empty() && !d.get.is_empty())
+            .map(|p| counsel.may_welcome(p.player, &d.give, &d.get));
+        assist::preview(&t.hand, &t.goals, &d.give, &d.get, partner, welcome)
     }
 
     /// Player `p`'s hand, charters, pieces left and bank rates.

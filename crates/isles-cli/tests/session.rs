@@ -138,7 +138,7 @@ fn looking_around_in_the_main_phase() {
         let s = g.turn_state().unwrap();
         s.phase == Phase::Roll && s.current == ADA
     }));
-    let script = "r\nhand\ns\nb\nboard corners\nboard sides\ncosts\nhelp\nlog 3\nrelvars\nquery building\nquery HAND\nquery charter\nquery game\nquery nothing\nm\nq\n";
+    let script = "r\nhand\ns\nb\nboard corners\nboard sides\ncosts\nhelp\nlog 3\nrelvars\nquery building\nquery HAND\nquery KNOWN\nquery charter\nquery game\nquery nothing\nm\nq\n";
     let (_, game, text) = run(game, script);
     assert!(text.contains("Ada rolled"), "{text}");
     assert!(text.contains("Ada's hand:"));
@@ -147,9 +147,12 @@ fn looking_around_in_the_main_phase() {
     assert!(text.contains("Terrain → resource"));
     assert!(text.contains("2 grain, 3 copper"));
     assert!(text.contains("Looking around"));
-    assert!(text.contains("The game is 30 relvars"));
+    assert!(text.contains("The game is 32 relvars"));
     assert!(text.contains("BUILDING (6 tuples, degree 3)"));
     assert!(text.contains("no relvar called NOTHING"));
+    // What the table knows of every hand is public: all of it is shown.
+    assert!(text.contains("KNOWN (15 tuples, degree 4)"), "{text}");
+    assert!(text.contains("What the table knows of each hand"), "{text}");
     // Only Ada's hand is shown, and the generator state is projected away.
     let hand_table = text.split("HAND (").nth(1).unwrap();
     let hand_rows = hand_table.split("└").next().unwrap();

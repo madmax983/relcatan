@@ -9,16 +9,21 @@
 //!   a local `verus` binary to skip the download).
 //! - `cargo xtask coverage`: line coverage with `cargo llvm-cov`, failing
 //!   below 85%.
+//! - `cargo xtask package [--universal]`: release builds of the window and
+//!   the terminal game, packaged for this system (a signed `.app` in a
+//!   `.zip` on macOS, a `.zip` on Windows, a `.tar.gz` on Linux) in
+//!   `<target>/package/`; see [`package`].
 //!
 //! `--dry-run` prints the commands instead of running them.
 
+mod package;
 mod step;
 mod verus;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 
 use crate::step::{Step, run_all};
 
@@ -26,7 +31,7 @@ use crate::step::{Step, run_all};
 const COVERAGE_MIN: &str = "85";
 
 const USAGE: &str = "\
-usage: cargo xtask <task> [--dry-run]
+usage: cargo xtask <task> [--dry-run] [--universal]
 
 tasks:
   ci        cargo fmt --check, clippy -D warnings, cargo test --release,
@@ -34,9 +39,14 @@ tasks:
   verus     check the kernel proofs in verify/verus with the pinned Verus
             (VERUS=<path> uses a local binary instead of downloading one)
   coverage  line coverage with cargo llvm-cov, failing below 85%
+  package   release builds of tuple-isles-gui and tuple-isles, packaged for
+            this system in <target>/package/: on macOS \"Tuple Isles.app\"
+            (ad-hoc signed) in a .zip, on Windows a .zip, on Linux a .tar.gz
 
 options:
-  --dry-run print the commands instead of running them";
+  --dry-run   print the commands instead of running them
+  --universal with package on macOS: build for Apple Silicon and Intel and
+              join them into one app";
 
 /// A task to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +57,8 @@ enum Task {
     Verus,
     /// Line coverage.
     Coverage,
+    /// Release archives for this system.
+    Package,
     /// Print the usage.
     Help,
 }
@@ -56,21 +68,29 @@ enum Task {
 struct Cli {
     task: Task,
     dry_run: bool,
+    /// `package` on macOS: both Mac architectures in one app.
+    universal: bool,
 }
 
 /// Parses the arguments after `cargo xtask`.
 fn parse(args: &[String]) -> Result<Cli> {
     let mut task = None;
     let mut dry_run = false;
+    let mut universal = false;
     for arg in args {
         let next = match arg.as_str() {
             "--dry-run" => {
                 dry_run = true;
                 continue;
             }
+            "--universal" => {
+                universal = true;
+                continue;
+            }
             "ci" => Task::Ci,
             "verus" => Task::Verus,
             "coverage" => Task::Coverage,
+            "package" => Task::Package,
             "help" | "-h" | "--help" => Task::Help,
             other => bail!("unknown argument `{other}`\n\n{USAGE}"),
         };
@@ -78,9 +98,14 @@ fn parse(args: &[String]) -> Result<Cli> {
             bail!("give one task at a time\n\n{USAGE}");
         }
     }
+    let task = task.unwrap_or(Task::Help);
+    if universal && task != Task::Package {
+        bail!("--universal goes with the package task\n\n{USAGE}");
+    }
     Ok(Cli {
-        task: task.unwrap_or(Task::Help),
+        task,
         dry_run,
+        universal,
     })
 }
 
@@ -141,6 +166,20 @@ fn run(cli: Cli, root: &Path) -> Result<()> {
             let target = target_dir(root, configured.as_deref());
             verus::run(root, &target, cli.dry_run)
         }
+        Task::Package => {
+            let configured = std::env::var("CARGO_TARGET_DIR").ok();
+            let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml"))
+                .context("could not read the workspace's Cargo.toml")?;
+            let package = package::Package {
+                os: package::System::host(),
+                arch: std::env::consts::ARCH.to_owned(),
+                universal: cli.universal,
+                version: package::workspace_version(&cargo_toml)?,
+                root: root.to_path_buf(),
+                target: target_dir(root, configured.as_deref()),
+            };
+            package::run(&package, cli.dry_run)
+        }
         Task::Coverage => {
             if !cli.dry_run && !Step::cargo(&["llvm-cov", "--version"]).succeeds_quietly(root) {
                 bail!(
@@ -183,14 +222,16 @@ mod tests {
             parse(&args(&["ci"])).expect("ci"),
             Cli {
                 task: Task::Ci,
-                dry_run: false
+                dry_run: false,
+                universal: false,
             }
         );
         assert_eq!(
             parse(&args(&["--dry-run", "verus"])).expect("verus"),
             Cli {
                 task: Task::Verus,
-                dry_run: true
+                dry_run: true,
+                universal: false,
             }
         );
         assert_eq!(
@@ -200,6 +241,20 @@ mod tests {
             Task::Coverage
         );
         assert_eq!(parse(&args(&["--help"])).expect("help").task, Task::Help);
+        assert_eq!(
+            parse(&args(&["package", "--universal"])).expect("package"),
+            Cli {
+                task: Task::Package,
+                dry_run: false,
+                universal: true,
+            }
+        );
+    }
+
+    #[test]
+    fn universal_goes_only_with_package() {
+        assert!(parse(&args(&["ci", "--universal"])).is_err());
+        assert!(parse(&args(&["--universal"])).is_err());
     }
 
     #[test]
@@ -251,11 +306,12 @@ mod tests {
     #[test]
     fn dry_runs_succeed_without_running_anything() {
         let root = workspace_root();
-        for task in [Task::Ci, Task::Coverage, Task::Help] {
+        for task in [Task::Ci, Task::Coverage, Task::Package, Task::Help] {
             run(
                 Cli {
                     task,
                     dry_run: true,
+                    universal: false,
                 },
                 &root,
             )

@@ -21,7 +21,12 @@ relvar.workspace = true
 anyhow.workspace = true
 gpui = "0.3.0"
 # Without the x11 and wayland features no window opens on Linux.
-gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+# `runtime_shaders` makes macOS compile gpui's Metal shaders when the window
+# opens instead of at build time with `xcrun metal`, which needs a full Xcode
+# (and its separately downloaded Metal toolchain): with it the game builds on
+# any Mac with rustup and the Command Line Tools. It changes nothing on Linux
+# or Windows. See docs/adr/0008-desktop-builds-and-macos.md.
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland", "runtime_shaders"] }
 
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }

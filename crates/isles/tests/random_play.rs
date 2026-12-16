@@ -1,6 +1,7 @@
 //! Random legal play: every move `legal_actions` lists must apply cleanly,
 //! and so must well-formed trade offers (which it never lists); the
-//! database's assertions must hold throughout.
+//! database's assertions must hold throughout, and the table's knowledge of
+//! every hand must contain the hand after every move.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -58,6 +59,7 @@ fn play_counting(
         let events = game
             .apply(p, &choice)
             .unwrap_or_else(|e| panic!("seed {seed}: legal move {choice:?} by {p} failed: {e}"));
+        rules_support::assert_knowledge_sound(&game);
         for e in events {
             match e {
                 Event::Offered { .. } => offers.0 += 1,
