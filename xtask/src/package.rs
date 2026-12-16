@@ -510,8 +510,14 @@ mod tests {
         }
     }
 
+    /// The plan as text, with `/` for every path separator: on Windows
+    /// `Path::join` writes a backslash, and the expected plans are written once.
     fn lines(package: &Package) -> Vec<String> {
-        package.plan().iter().map(ToString::to_string).collect()
+        package
+            .plan()
+            .iter()
+            .map(|op| op.to_string().replace('\\', "/"))
+            .collect()
     }
 
     #[test]
